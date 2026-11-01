@@ -20,7 +20,7 @@ from _common import ROOT
 from check_continuity import (ContinuityError, MAX_INDEX_LINES, MAX_PROJECT_BYTES, _assert_no_reparse, _assert_private,
                               _check_context_id, _read_json, _read_yaml, _safe_relative_path, _validate, load_context, repo_id_for)
 from checkpoint_continuity import _context_lock, _replace_record, _record_bytes
-from continuity_adapters import _attachment, _native_sandbox_command, handoff_status, select_context
+from continuity_adapters import _attachment, handoff_status, select_context
 from create_continuity import create_context
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "Stop")
@@ -255,7 +255,7 @@ def status(root, repo):
 
 
 def save_enrolled(root, repo, context_id, snapshot, project, *, writer_session_id, reconcile=False):
-    """Narrow native sandbox for an enrolled writer; no fallback to ambient access."""
+    """Save through the selected writer using the caller's existing permissions."""
     config = _config(root)
     repo = _repository(repo)
     _check_context_id(context_id)
@@ -272,73 +272,28 @@ def save_enrolled(root, repo, context_id, snapshot, project, *, writer_session_i
     if (actual_session != writer["session_id"]
             or actual_home != Path(config["paths"][f'codex_home_{writer["host"]}']).resolve()):
         raise ContinuityError("save process does not match the selected host/session; labels are not permission proof")
-    executable = Path(config["paths"]["codex_cli"])
-    _assert_no_reparse(executable)
-    if not executable.is_absolute() or not executable.is_file():
-        raise ContinuityError("native context sandbox executable is unavailable")
-    # A nested native sandbox need not see the outer sandbox's private TEMP.
-    # Read bounded inputs as the caller; transfer bytes, not temporary paths.
     try:
         snapshot_value = _read_json(snapshot.resolve(), 1_048_576)[0]
         project_value = _read_json(project.resolve(), MAX_PROJECT_BYTES)[0]
-        # Reuse the writer's read-only validation before spending a native
-        # initialization/approval; the locked writer still revalidates all input.
         from sync_continuity import _snapshot_base
         from check_continuity import _stable_ref_status
         _snapshot_base(snapshot_value)
         _record_bytes(project_value, "continuity-project.schema.json", project, MAX_PROJECT_BYTES)
         _stable_ref_status(repo, project_value["stable_refs"])
-        payload = json.dumps({"snapshot": snapshot_value, "project": project_value},
-                             ensure_ascii=False, allow_nan=False)
     except (ContinuityError, OSError, ValueError):
-        raise ContinuityError("native save input unavailable or invalid; no fallback was attempted") from None
-    if len(payload.encode("utf-8")) > 1_048_576:
-        raise ContinuityError("native save input exceeds its hard cap")
-    context_dir = _safe_relative_path(root, f"memory/continuity/{repo_id_for(repo)}/{context_id}", "context")
-    command = _native_sandbox_command(executable, repo, context_dir)
-    layered = config.get("host", {}).get(f'codex_config_profile_{writer["host"]}')
-    if layered:
-        command.extend(["--profile", layered])
-    command.extend(["--", sys.executable, "-X", "utf8", "-B", str(root / "scripts/continuity_handoff.py"),
-                    "--mei-root", str(root), "--repo-root", str(repo), "--context-id", context_id,
-                    "--input-stdin",
-                    "--writer-session-id", writer_session_id])
-    if reconcile:
-        command.append("--reconcile")
-    child = subprocess.run(command, input=payload, capture_output=True, encoding="utf-8", timeout=20,
-                           env=dict(os.environ, CODEX_HOME=str(actual_home), PYTHONDONTWRITEBYTECODE="1"))
-    if child.returncode:
-        # Distinguish writer rejection from native initialization; never forward
-        # raw error/stdout/stderr or arbitrary fields from child output.
-        stderr = child.stderr or ""
-        reason = ("runtime_cap_sid_unavailable" if "write cap sid file" in stderr else
-                  "runtime_restricted_token_unavailable" if "createrestrictedtoken failed:" in stderr.lower() else
-                  "runtime_desktop_unavailable" if "createdesktopw failed:" in stderr.lower() else
-                  "runtime_home_unavailable" if "canonicaliz" in stderr.lower() else
-                  "native_child_failed")
-        try:
-            wire = json.loads(child.stdout)
-        except (TypeError, ValueError):
-            wire = None
-        stage = "; stage=native_initialization" if reason.startswith("runtime_") else ""
-        if isinstance(wire, dict):
-            writer_status = wire.get("status")
-            if writer_status in ("handoff_conflict", "handoff_needs_reconcile", "handoff_lock_timeout"):
-                reason = "writer_" + writer_status.removeprefix("handoff_")
-            elif writer_status == "error":
-                code = wire.get("error_code")
-                reason = ("writer_" + code if code in (
-                    "invalid_json", "invalid_encoding", "permission_denied", "file_not_found",
-                    "io_error", "continuity_rejected", "proposal_rejected", "invalid_value")
-                    else "writer_rejected_unclassified")
-                if wire.get("failure_stage") in ("read_stdin", "read_snapshot", "read_project", "read_memory_draft", "save_handoff"):
-                    stage = "; stage=" + wire["failure_stage"]
-        raise ContinuityError(f"selected native save failed: exit={child.returncode}; reason={reason}{stage}; "
-                              "no fallback was attempted")
-    wire = json.loads(child.stdout)
-    if wire.get("status") not in {"handoff_saved", "handoff_noop"}:
-        raise ContinuityError("selected native writer did not save")
-    return wire
+        raise ContinuityError("save input unavailable or invalid; no save was attempted") from None
+    from continuity_handoff import save_handoff
+    try:
+        result = save_handoff(repo, context_id, snapshot_value, project_value,
+                              writer_session_id=writer_session_id, mei_root=root, reconcile=reconcile)
+    except (ContinuityError, OSError, ValueError):
+        raise ContinuityError("selected writer rejected or could not save; reread before retry") from None
+    if result.get("status") not in {"handoff_saved", "handoff_noop"}:
+        reason = result.get("status")
+        if reason not in {"handoff_conflict", "handoff_needs_reconcile", "handoff_lock_timeout"}:
+            reason = "handoff_failed"
+        raise ContinuityError(f"selected writer did not save: {reason}; reread before retry")
+    return result
 
 
 def main(argv=None):

@@ -6,7 +6,6 @@ memory_root = "<absolute-path-to-Mei-checkout>/memory/markdown"
 codex_home = "<absolute-path-to-personal-Codex-directory>"
 codex_home_gui1 = "<absolute-path-to-GUI1-Codex-directory>"
 codex_home_gui2 = "<absolute-path-to-GUI2-Codex-directory>"
-codex_cli = "<absolute-path-to-native-Codex-executable>"
 codex_memory_source_gui1 = "<absolute-path-to-GUI1-Codex-directory>/memories"
 codex_memory_source_gui2 = "<absolute-path-to-GUI2-Codex-directory>/memories"
 skills_root = "<absolute-path-to-personal-Codex-skills>"
@@ -15,18 +14,10 @@ obsidian_vault = "<absolute-path-to-Mei-checkout>/memory/markdown"
 obsidian_memory_dir = ""
 
 [profiles]
-project = "mei-project"
 maintainer = "mei-maintainer"
-personal_memory = "mei-personal-memory"
-continuity_writer = "mei-continuity-writer"
 
 [host]
 memory_injection = true
-# Enable only after explicit selection and native permission-boundary tests.
-continuity_lifecycle_profile = false
-continuity_draft_profile = false
-obsidian_projection_profile = false
-# If required by this host, e.g. codex_config_profile_gui2 = "relay"
 
 [continuity.selected_contexts]
 # Explicitly bind a verified repository ID when several active contexts exist.

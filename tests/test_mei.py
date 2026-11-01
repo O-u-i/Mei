@@ -202,44 +202,34 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual((homes[0] / "config.toml").read_bytes(), original)
             self.assertEqual((homes[1] / "config.toml").read_bytes(), original)
 
-    def test_lifecycle_and_receipts_use_local_grants_not_attachment_profile(self):
-        import tomllib
-        from continuity_adapters import _event_receipt, _sandboxed_lifecycle
-
+    def test_lifecycle_and_receipts_use_existing_permissions_and_writer(self):
         with fixture_root() as directory:
             fixture, homes = self.fixture(directory)
             setup(fixture.mei, ["gui1"], apply=True)
             attach(fixture.mei, fixture.repo, context_id="shared", host="gui1",
                    session_id="session-a", role="writer", apply=True)
-            native = directory / "native.exe"
-            native.write_bytes(b"mock only")
-            config = fixture.mei / "local/paths.toml"
-            config.write_text(config.read_text() + f"codex_cli = '{native}'\n", encoding="utf-8")
-            args = SimpleNamespace(mei_root=fixture.mei, repo_root=fixture.repo, context_id="shared",
-                                   lifecycle_child=False, diagnostic_child=False)
+            command = [sys.executable, "-X", "utf8", "-B", str(ROOT / "scripts/continuity_adapters.py"),
+                       "--mei-root", str(fixture.mei), "--host", "gui1"]
             envelope = {"hook_event_name": "UserPromptSubmit", "session_id": "session-a",
-                        "cwd": str(fixture.repo)}
-            real_run = subprocess.run
-            commands = []
-
-            def run(command, **kwargs):
-                if command[0] != str(native):
-                    return real_run(command, **kwargs)
-                commands.append(command)
-                return SimpleNamespace(returncode=0, stdout='{"continue":true,"diagnostics":"recorded"}')
-
-            with patch("continuity_adapters.subprocess.run", side_effect=run):
-                self.assertTrue(_sandboxed_lifecycle(args, envelope, "gui1", homes[0], "shared")["continue"])
-                self.assertEqual(_event_receipt(args, envelope, "gui1"), "recorded")
-                self.assertIsNone(_sandboxed_lifecycle(args, dict(envelope, session_id="foreign"),
-                                                     "gui1", homes[0], "shared"))
-                with self.assertRaisesRegex(ContinuityError, "context differs"):
-                    _sandboxed_lifecycle(args, envelope, "gui1", homes[0], "another")
-            self.assertEqual(len(commands), 2)
-            for command, target in zip(commands, (fixture.context_dir, fixture.mei / "local/hook-events")):
-                grant = tomllib.loads(command[command.index("-c") + 1])["permissions"]["mei-worker"]
-                self.assertEqual(grant, {"extends": ":read-only", "filesystem": {str(target.resolve()): "write"},
-                                         "network": {"enabled": False}})
+                        "cwd": str(fixture.repo), "prompt": "PRIVATE-SYNTHETIC-PROMPT"}
+            env = dict(os.environ, CODEX_HOME=str(homes[0]))
+            child = subprocess.run(command, input=json.dumps(envelope), capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertTrue(json.loads(child.stdout)["continue"])
+            after = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+            self.assertEqual(after["status"], "dirty")
+            receipt = status(fixture.mei, fixture.repo)["events"]["gui1"]["UserPromptSubmit"]
+            self.assertEqual(receipt["stage"], "finished")
+            self.assertNotIn("PRIVATE-SYNTHETIC-PROMPT", json.dumps(receipt))
+            envelope["session_id"] = "foreign"
+            child = subprocess.run(command, input=json.dumps(envelope), capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(load_context(fixture.repo, "shared", mei_root=fixture.mei), after)
+            envelope["session_id"] = "session-a"
+            child = subprocess.run(command, input=json.dumps(envelope), capture_output=True, encoding="utf-8",
+                                   env=dict(os.environ, CODEX_HOME=str(homes[1])))
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(load_context(fixture.repo, "shared", mei_root=fixture.mei), after)
 
     def test_writer_transfer_rechecks_dirty_state_and_queued_old_writes(self):
         from contextlib import contextmanager
@@ -372,19 +362,11 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual(recovered["project"]["next_step"], project["next_step"])
             self.assertEqual(recovered["project_sha256"], clean["project_sha256"])
             self.assertEqual(recovered["status"], "needs_reconcile")
-            # No native CLI in this fixture: a denied/unavailable diagnostic
-            # writer must be reported without corrupting recovered JSON.
-            self.assertEqual(recovered["event_diagnostics"], "native_sandbox_unavailable")
-            metadata = {"hook_event_name": "PostCompact", "session_id": "session-a", "trigger": "auto",
-                        "finished": True, "allow": True, "outcome": "adapter_returned"}
-            receipt_child = subprocess.run([*command, "--repo-root", str(fixture.repo), "--diagnostic-child"],
-                                           input=json.dumps(metadata), capture_output=True, encoding="utf-8")
-            self.assertEqual(json.loads(receipt_child.stdout)["diagnostics"], "recorded")
+            self.assertNotIn("event_diagnostics", recovered)
             receipt = status(fixture.mei, fixture.repo)["events"]["gui1"]["PostCompact"]
             self.assertEqual(receipt["stage"], "finished")
             self.assertFalse(receipt["native_event_verified"])
             # A native invocation selects via attachment, not --context-id.
-            # The diagnostic subprocess still receives that resolved context.
             from continuity_adapters import main as adapter_main
             import io
             from contextlib import redirect_stdout
@@ -395,126 +377,109 @@ class EnrollmentTests(unittest.TestCase):
                 self.assertTrue(record.called)
                 self.assertEqual(record.call_args.args[0].context_id, "shared")
 
-    def test_enrolled_save_requires_matching_writer_and_native_sandbox(self):
-        with fixture_root() as directory, patch("scripts.mei.repo_id_for") as identity:
+    def test_enrolled_save_uses_existing_permissions_and_preserves_guards(self):
+        with fixture_root() as directory:
             fixture, homes = self.fixture(directory)
-            identity.return_value = fixture.repo_id
-            attach(fixture.mei, fixture.repo, context_id="shared", host="gui1", session_id="session-a", role="writer", apply=True)
-            native = directory / "native.exe"
-            native.write_bytes(b"fixture, never executed")
-            config = fixture.mei / "local/paths.toml"
-            config.write_text(config.read_text() + f"codex_cli = '{native}'\n", encoding="utf-8")
+            attach(fixture.mei, fixture.repo, context_id="shared", host="gui1",
+                   session_id="session-a", role="writer", apply=True)
             snapshot = load_context(fixture.repo, "shared", mei_root=fixture.mei)
-            project = snapshot["project"]
-            (directory / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
-            (directory / "project.json").write_text(json.dumps(project), encoding="utf-8")
+            project = dict(snapshot["project"], next_step="Verified current writer saved this handoff.")
+            snapshot_path, project_path = directory / "snapshot.json", directory / "project.json"
+            snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+            project_path.write_text(json.dumps(project), encoding="utf-8")
+            records = [fixture.context_dir / name for name in ("project.json", "checkpointer.json")]
+            before = {path: path.read_bytes() for path in records}
             with patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="wrong"):
                 with self.assertRaises(ContinuityError):
-                    save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json", directory / "project.json", writer_session_id="gui1-session-a")
-            with patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"), \
-                    patch("scripts.mei._repository", return_value=fixture.repo), \
-                    patch("scripts.mei._attachment", return_value={"context_id": "shared", "writer": {"host": "gui1", "session_id": "session-a"}, "permission_profile": "mei-context-" + fixture.repo_id[5:]}), \
-                    patch("scripts.mei.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout='{"status":"handoff_saved"}')) as run:
-                result = save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json", directory / "project.json", writer_session_id="gui1-session-a")
+                    save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                  writer_session_id="gui1-session-a")
+            self.assertEqual({path: path.read_bytes() for path in records}, before)
+            with patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"):
+                result = save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                       writer_session_id="gui1-session-a")
                 self.assertEqual(result["status"], "handoff_saved")
-                self.assertEqual(run.call_args.args[0][1:4], ["sandbox", "-P", "mei-worker"])
-                import tomllib
-                command = run.call_args.args[0]
-                grant = tomllib.loads(command[command.index("-c") + 1])["permissions"]["mei-worker"]
-                self.assertEqual(grant, {"extends": ":read-only", "filesystem": {str(fixture.context_dir.resolve()): "write"}, "network": {"enabled": False}})
-                self.assertIn("--input-stdin", command)
-                self.assertNotIn("--snapshot", run.call_args.args[0])
-                self.assertNotIn("--project", run.call_args.args[0])
-                self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"snapshot": snapshot, "project": project})
-                self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(homes[0].resolve()))
-                self.assertEqual(run.call_args.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
-            # GUI1 may omit CODEX_HOME: forward the already verified default,
-            # never choose a different host or change the parent environment.
-            default_home = directory / "default-user/.codex"
-            default_home.mkdir(parents=True)
-            config_before = config.read_text()
-            config.write_text(config_before.replace(str(homes[0]), str(default_home)), encoding="utf-8")
-            with patch.dict(os.environ, CODEX_THREAD_ID="session-a"), \
-                    patch("scripts.mei.Path.home", return_value=default_home.parent), \
-                    patch("scripts.mei._repository", return_value=fixture.repo), \
-                    patch("scripts.mei._attachment", return_value={"context_id": "shared",
-                          "writer": {"host": "gui1", "session_id": "session-a"},
-                          "permission_profile": "mei-context-" + fixture.repo_id[5:]}), \
-                    patch("scripts.mei.subprocess.run", return_value=SimpleNamespace(
-                        returncode=0, stdout='{"status":"handoff_saved"}')) as run:
-                os.environ.pop("CODEX_HOME", None)
-                save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json",
-                              directory / "project.json", writer_session_id="gui1-session-a")
-                self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(default_home.resolve()))
-                self.assertNotIn("CODEX_HOME", os.environ)
-            config.write_text(config_before, encoding="utf-8")
-            with patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"), \
-                    patch("scripts.mei._repository", return_value=fixture.repo), \
-                    patch("scripts.mei._attachment", return_value={"context_id": "shared",
-                          "writer": {"host": "gui1", "session_id": "session-a"},
-                          "permission_profile": "mei-context-" + fixture.repo_id[5:]}), \
-                    patch("scripts.mei.subprocess.run", return_value=SimpleNamespace(
-                        returncode=1, stdout="", stderr="write cap sid file PRIVATE-SYNTHETIC-STDERR")):
-                with self.assertRaises(ContinuityError) as caught:
-                    save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json",
-                                  directory / "project.json", writer_session_id="gui1-session-a")
-                self.assertIn("runtime_cap_sid_unavailable", str(caught.exception))
-                self.assertNotIn("PRIVATE-SYNTHETIC-STDERR", str(caught.exception))
-            for signature, code in (("CreateRestrictedToken failed: 87", "runtime_restricted_token_unavailable"),
-                                    ("CreateDesktopW failed: 5", "runtime_desktop_unavailable")):
-                with self.subTest(signature=signature), \
-                        patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"), \
-                        patch("scripts.mei._repository", return_value=fixture.repo), \
-                        patch("scripts.mei.subprocess.run", return_value=SimpleNamespace(
-                            returncode=1, stdout="",
-                            stderr="windows sandbox failed: " + signature + " PRIVATE-SYNTHETIC-STDERR")) as run:
+                saved = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+                self.assertEqual(saved["project"]["next_step"], project["next_step"])
+                self.assertEqual(saved["status"], "clean")
+                self.assertEqual(saved["checkpointer"]["generation"], saved["checkpointer"]["synced_generation"])
+                saved_bytes = {path: path.read_bytes() for path in records}
+                with self.assertRaisesRegex(ContinuityError, "handoff_conflict"):
+                    save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                  writer_session_id="gui1-session-a")
+                self.assertEqual({path: path.read_bytes() for path in records}, saved_bytes)
+                snapshot_path.write_text(json.dumps(saved), encoding="utf-8")
+                project_path.write_text(json.dumps(dict(project, stable_refs=[
+                    {"kind": "file", "value": str(directory / "private.md")} ])), encoding="utf-8")
+                with self.assertRaisesRegex(ContinuityError, "input unavailable or invalid"):
+                    save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                  writer_session_id="gui1-session-a")
+                self.assertEqual({path: path.read_bytes() for path in records}, saved_bytes)
+                project_path.write_text(json.dumps(project), encoding="utf-8")
+                with patch("continuity_handoff.save_handoff", side_effect=PermissionError("PRIVATE-SYNTHETIC")):
                     with self.assertRaises(ContinuityError) as caught:
-                        save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json",
-                                      directory / "project.json", writer_session_id="gui1-session-a")
-                    self.assertIn(code + "; stage=native_initialization", str(caught.exception))
-                    self.assertNotIn("PRIVATE-SYNTHETIC-STDERR", str(caught.exception))
-                    self.assertEqual(sum(call.args[0][0] == str(native) for call in run.call_args_list), 1)
-            cases = [
-                ({"status": "handoff_conflict"}, "writer_conflict"),
-                ({"status": "handoff_needs_reconcile"}, "writer_needs_reconcile"),
-                ({"status": "error", "error_code": "invalid_json",
-                  "failure_stage": "read_project"}, "writer_invalid_json; stage=read_project"),
-                ({"status": "error", "error_code": "permission_denied",
-                  "failure_stage": "read_snapshot"}, "writer_permission_denied; stage=read_snapshot"),
-                ({"status": "error", "error_code": "PRIVATE-SYNTHETIC",
-                  "failure_stage": "PRIVATE-SYNTHETIC"}, "writer_rejected_unclassified"),
-                (["PRIVATE-SYNTHETIC"], "native_child_failed"),
-            ]
-            for payload, reason in cases:
-                if isinstance(payload, dict):
-                    payload["error"] = "PRIVATE-SYNTHETIC-ERROR"
-                with self.subTest(reason=reason), \
-                        patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"), \
-                        patch("scripts.mei._repository", return_value=fixture.repo), \
-                        patch("scripts.mei.subprocess.run", return_value=SimpleNamespace(
-                            returncode=1, stdout=json.dumps(payload), stderr="PRIVATE-SYNTHETIC-STDERR")):
-                    with self.assertRaises(ContinuityError) as caught:
-                        save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json",
-                                      directory / "project.json", writer_session_id="gui1-session-a")
-                    self.assertIn(reason, str(caught.exception))
-                    self.assertNotIn("PRIVATE-SYNTHETIC", str(caught.exception))
-            for raw in ('{"PRIVATE-SYNTHETIC": 1, "PRIVATE-SYNTHETIC": 2}', 'x' * 65_537, '{}',
-                        json.dumps(dict(project, stable_refs=[{"kind": "file",
-                            "value": str(directory / "PRIVATE-SYNTHETIC.md")}]))):
-                (directory / "project.json").write_text(raw, encoding="utf-8")
-                with self.subTest(input_size=len(raw)), \
-                        patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"), \
-                        patch("scripts.mei._repository", return_value=fixture.repo), \
-                        patch("scripts.mei._attachment", return_value={"context_id": "shared",
-                              "writer": {"host": "gui1", "session_id": "session-a"},
-                              "permission_profile": "mei-context-" + fixture.repo_id[5:]}), \
-                        patch("scripts.mei.subprocess.run") as run:
-                    with self.assertRaisesRegex(ContinuityError, "input unavailable or invalid") as caught:
-                        save_enrolled(fixture.mei, fixture.repo, "shared", directory / "snapshot.json",
-                                      directory / "project.json", writer_session_id="gui1-session-a")
-                    self.assertNotIn("PRIVATE-SYNTHETIC", str(caught.exception))
-                    run.assert_not_called()
+                        save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                      writer_session_id="gui1-session-a")
+                self.assertNotIn("PRIVATE-SYNTHETIC", str(caught.exception))
+                self.assertEqual({path: path.read_bytes() for path in records}, saved_bytes)
 
+    def test_installed_entrypoint_saves_with_selected_writer(self):
+        import shutil
+        import tomllib
+
+        entry = Path(__file__).resolve().parents[1] / "local" / "paths.toml"
+        if not entry.is_file():
+            self.skipTest("installed Mei skill is not configured")
+        with entry.open("rb") as stream:
+            skill_root = Path(tomllib.load(stream)["paths"]["skills_root"])
+        dispatcher = skill_root / "knowledge-governance/mei-continuity/scripts/entry.py"
+        if not dispatcher.is_file():
+            self.skipTest("installed Mei continuity entrypoint is unavailable")
+        with fixture_root() as directory:
+            fixture, homes = self.fixture(directory)
+            shutil.copytree(ROOT / "scripts", fixture.mei / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(ROOT / "schemas", fixture.mei / "schemas")
+            attach(fixture.mei, fixture.repo, context_id="shared", host="gui1",
+                   session_id="session-a", role="writer", apply=True)
+            snapshot = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+            project = dict(snapshot["project"], next_step="Installed entrypoint saved current progress.")
+            snapshot_path, project_path = directory / "snapshot.json", directory / "project.json"
+            snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+            project_path.write_text(json.dumps(project), encoding="utf-8")
+            command = [sys.executable, "-X", "utf8", "-B", str(dispatcher), "save",
+                       "--repo-root", str(fixture.repo), "--context-id", "shared",
+                       "--snapshot", str(snapshot_path), "--project", str(project_path),
+                       "--writer-session-id", "gui1-session-a"]
+            child = subprocess.run(command, capture_output=True, encoding="utf-8", env=dict(
+                os.environ, MEI_ROOT=str(fixture.mei), CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"))
+            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+            self.assertEqual(json.loads(child.stdout)["status"], "handoff_saved")
+            readback = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+            self.assertEqual(readback["project"]["next_step"], project["next_step"])
+            self.assertEqual(readback["status"], "clean")
+
+    def test_enrolled_recovery_requires_explicit_reconcile(self):
+        with fixture_root() as directory:
+            fixture, homes = self.fixture(directory)
+            attach(fixture.mei, fixture.repo, context_id="shared", host="gui1",
+                   session_id="session-a", role="writer", apply=True)
+            handle_lifecycle_event(fixture.repo, "shared", "precompact_auto",
+                                   mei_root=fixture.mei, writer_session_id="gui1-session-a")
+            snapshot = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+            project = dict(snapshot["project"], next_step="Reviewed recovery summary.")
+            snapshot_path, project_path = directory / "snapshot.json", directory / "project.json"
+            snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+            project_path.write_text(json.dumps(project), encoding="utf-8")
+            records = [fixture.context_dir / name for name in ("project.json", "checkpointer.json")]
+            before = {path: path.read_bytes() for path in records}
+            with patch.dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a"):
+                with self.assertRaisesRegex(ContinuityError, "handoff_needs_reconcile"):
+                    save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                  writer_session_id="gui1-session-a")
+                self.assertEqual({path: path.read_bytes() for path in records}, before)
+                result = save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                       writer_session_id="gui1-session-a", reconcile=True)
+            self.assertEqual(result["status"], "handoff_saved")
+            self.assertEqual(load_context(fixture.repo, "shared", mei_root=fixture.mei)["status"], "clean")
     def test_handoff_cli_classifies_input_failure_without_running_writer(self):
         import io
         from contextlib import redirect_stdout

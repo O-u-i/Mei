@@ -50,7 +50,7 @@ def initialize(root: Path = ROOT, codex_home: Path | None = None) -> list[Path]:
     local_config += "".join(f"{key} = {json.dumps(str(value), ensure_ascii=False)}\n" for key, value in paths.items())
     local_config += f"obsidian_vault = {json.dumps(str(obsidian_vault), ensure_ascii=False)}\n"
     local_config += f"obsidian_memory_dir = {json.dumps(os.environ.get('MEI_OBSIDIAN_MEMORY_DIR', ''), ensure_ascii=False)}\n"
-    local_config += '\n[profiles]\nproject = "mei-project"\nmaintainer = "mei-maintainer"\n'
+    local_config += '\n[profiles]\nmaintainer = "mei-maintainer"\n'
 
     sources = [
         (root / "local" / "paths.toml", local_config),

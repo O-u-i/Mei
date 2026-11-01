@@ -1,20 +1,17 @@
 # Permissions policy
 
-The Codex `mei-project` profile is the ordinary project mode: the project workspace remains writable, Mei canonical memory and policies are read-only, and the only Mei write exception is creating one eligible redacted trajectory in `trajectories/inbox`. A separately selected `mei-personal-memory` profile may create a reviewed low-risk Markdown note and its bounded index under `memory_root`; existing-note changes require a proposal and explicit maintainer approval. It cannot write legacy JSON, registries, continuity, credentials, or host runtime state. The CLI requires `--reviewed-personal` for direct low-risk creation. An existing-note update requires both the current base hash and a content-bound, explicitly approved proposal; a previous hash alone never authorizes an update.
+Ordinary project work may read Mei, save an explicitly authorized continuity handoff through its entrypoint, and create one eligible redacted trajectory. It does not curate canonical memory, registries, policies or personal Skills. Reviewed low-risk personal memory creation and approved existing-note changes use their explicit workflows; the CLI's review, base-hash and content-bound approval checks still apply.
 
 Continuity enrollment binds one explicit repo/context and host/session writer in
-Mei's local attachment. It creates no persistent context, lifecycle or diagnostics
-profiles in either host configuration. Every enrolled native worker receives a command-local
-`mei-worker` grant extending `:read-only`, with exactly one writable context
-directory (or `local/hook-events` for metadata diagnostics) and network disabled.
-Old attachment profile fields are compatibility data, not sandbox selectors.
-No denied write may fall back to ambient access or a broader grant. Writer
-identity, locks, CAS, validation and explicit clean-state takeover remain required.
+Mei's local attachment. Saves and hooks use the host process's existing permissions;
+Mei creates no worker permission profile and does not request or change permissions.
+Old attachment profile fields remain compatibility data. Writer identity, locks,
+CAS, validation and explicit clean-state takeover remain required.
 Explicit creation/index rebase is a maintainer operation with technical backups.
 User-level hook discovery and trust remain native user actions; never synthesize
 trust hashes or use a trust-bypass flag as acceptance.
-Legacy unenrolled lifecycle opt-in retains its explicitly configured named grant;
-it is never reinterpreted as permission to write a newly selected context.
+Legacy unenrolled lifecycle writes require an explicitly matching thread ID;
+an old profile label alone never enables them.
 
 The default Obsidian vault is `memory/markdown` itself. Direct-root sync and
 drift checks are read-only: they never generate a second note projection or
@@ -23,9 +20,8 @@ projections use the explicit Obsidian sync entrypoint. The old
 `mei-obsidian-projection` and `mei-continuity-writer` menu profiles are no longer
 required. An environment-variable profile name is not proof of authorization.
 Personal semantic writes and governed promotion are never automatic hook work.
-No helper may silently choose a broader profile after a denied write.
 
-The explicitly selected Codex `mei-maintainer` profile is for a scoped Mei maintenance task. It may write the Mei checkout and the user-selected installed skill directory only within that task, while Curator review, provenance, conflict checks, validation, and explicit promotion decisions still apply. It does not authorize other projects, credentials, system permissions, or automatic promotion.
+`mei-maintainer` is the only custom Mei profile retained for scoped maintenance. The user may select the host's Full Access mode for ordinary work; it grants broad filesystem and network capabilities, not permission to ignore the user, proposal approval, writer ownership or CAS. Skills and instructions are behavioral controls, not filesystem isolation. A denied operation stops; any permission change or approval belongs to the user and host.
 
 The installed personal skills directory is independent of `codex_home`; record its machine-specific location as `skills_root` in Git-ignored `local/paths.toml` and the local skill registry. The repository validator checks that active skill pointers resolve under the configured `skills_root`, not that it equals `codex_home/skills`. GUI1 and GUI2 may use different host homes and memory-source paths, but both resolve the same Mei `memory_root` and continuity root.
 

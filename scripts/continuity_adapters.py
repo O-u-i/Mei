@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,62 +59,16 @@ def _attachment(mei_root: Path, repo_root: Path) -> dict[str, Any] | None:
     return value
 
 
-def _native_sandbox_command(executable: Path, repo: Path, write_root: Path) -> list[str]:
-    """One invocation-local worker grant, never a host-global menu entry."""
-    _assert_no_reparse(write_root)
-    grant = ('permissions.mei-worker={extends=":read-only",filesystem={'
-             + json.dumps(str(write_root.resolve())) + '="write"},network={enabled=false}}')
-    return [str(executable), "sandbox", "-P", "mei-worker", "-c", grant, "-C", str(repo)]
-
-
 def _event_receipt(args, envelope, host, *, wire=None, error=None):
     """Five latest metadata receipts per repo/host, no prompts or transcript text.
 
     These record adapter observations, NOT host authenticity or effective grants.
     No receipt means unknown, not proof that the host never fired an event.
     """
-    if args.lifecycle_child:
-        return "disabled"
     if (_local_config(args.mei_root).get("host", {}).get("event_diagnostics") is not True
             and not (args.mei_root / "local/host-setup.json").is_file()):
         return "disabled"
     try:
-        marker = args.mei_root / "local/host-setup.json"
-        if marker.is_file() and not args.diagnostic_child:
-            config = _local_config(args.mei_root)
-            executable = Path(config.get("paths", {}).get("codex_cli", ""))
-            if not executable.is_absolute() or not executable.is_file():
-                return "native_sandbox_unavailable"
-            command = _native_sandbox_command(executable, args.repo_root, args.mei_root / "local/hook-events")
-            layered = config.get("host", {}).get(f"codex_config_profile_{host}")
-            if layered:
-                command.extend(["--profile", layered])
-            command.extend(["--", sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()),
-                            "--mei-root", str(args.mei_root), "--repo-root", str(args.repo_root),
-                            "--host", host, "--diagnostic-child"])
-            # Only allowlisted technical metadata crosses this boundary.
-            payload = {key: envelope[key] for key in ("hook_event_name", "trigger", "session_id", "stop_hook_active") if key in envelope}
-            source = envelope.get("source")
-            if isinstance(source, str) and source in {"startup", "resume", "clear", "compact", "fork"}:
-                payload["source"] = source
-            payload["finished"] = wire is not None
-            payload["allow"] = wire.get("continue", True) if wire else True
-            payload["save_requested"] = wire.get("decision") == "block" if wire else False
-            payload["outcome"] = ("adapter_failure" if error else "skipped" if wire and wire.get("suppressOutput") else
-                                  "not_attached" if wire and "no selected context" in wire.get("systemMessage", "") else "adapter_returned")
-            if isinstance(error, _LifecycleFailure):
-                payload["failure_stage"] = error.diagnostic["stage"]
-                if type(error.diagnostic.get("exit_code")) is int:
-                    payload["exit_code"] = error.diagnostic["exit_code"]
-            if args.context_id:
-                payload["context_id"] = args.context_id
-            child = subprocess.run(command, input=json.dumps(payload), capture_output=True, encoding="utf-8", timeout=2)
-            if child.returncode:
-                return f"sandbox_exit_{child.returncode}"
-            if len(child.stdout) > 8192:
-                return "invalid_response"
-            result = json.loads(child.stdout).get("diagnostics")
-            return result if isinstance(result, str) and len(result) <= 100 else "invalid_response"
         if __package__:
             from .check_continuity import repo_id_for
             from .checkpoint_continuity import _context_lock, _replace_record
@@ -140,11 +93,7 @@ def _event_receipt(args, envelope, host, *, wire=None, error=None):
                                {"startup", "resume", "clear", "compact", "fork"} else "unspecified")
         if event == STOP_EVENT:
             value["stop_hook_active"] = envelope.get("stop_hook_active") is True
-        if args.diagnostic_child and finished:
-            value.update(allow=envelope.get("allow") is True, save_requested=envelope.get("save_requested") is True,
-                         outcome=envelope.get("outcome") if envelope.get("outcome") in
-                         {"adapter_failure", "skipped", "not_attached", "adapter_returned"} else "unknown")
-        elif wire is not None:
+        if wire is not None:
             value.update(allow=wire.get("continue", True), save_requested=wire.get("decision") == "block",
                          outcome="adapter_failure" if error else "adapter_returned")
             message = wire.get("systemMessage", "")
@@ -158,17 +107,17 @@ def _event_receipt(args, envelope, host, *, wire=None, error=None):
             value["context_id"] = args.context_id
         elif isinstance(envelope.get("context_id"), str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", envelope["context_id"]):
             value["context_id"] = envelope["context_id"]
-        failure_stage = error.diagnostic.get("stage") if isinstance(error, _LifecycleFailure) else envelope.get("failure_stage")
+        failure_stage = envelope.get("failure_stage")
         if failure_stage in {"timeout", "response", "launch", "exit"}:
             value["failure_stage"] = failure_stage
-        exit_code = error.diagnostic.get("exit_code") if isinstance(error, _LifecycleFailure) else envelope.get("exit_code")
+        exit_code = envelope.get("exit_code")
         if type(exit_code) is int:
             value["exit_code"] = exit_code
         with _context_lock(directory, 0.2):
             path = _safe_relative_path(directory, f"{event}.json", "event receipt")
             _replace_record(path, (json.dumps(value) + "\n").encode())
         return "recorded"
-    except (ContinuityError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+    except (ContinuityError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return "unavailable:" + type(exc).__name__
 
 
@@ -188,22 +137,6 @@ def _emit(args, envelope, host, wire, *, error=None):
         else:
             wire["systemMessage"] = wire.get("systemMessage", "") + f" Mei diagnostics: {status}."
     print(json.dumps(wire, ensure_ascii=False))
-
-
-class _LifecycleFailure(ContinuityError):
-    """Only allowlisted metadata may cross the subprocess diagnostic boundary."""
-
-    def __init__(self, stage: str, *, exit_code: int | None = None, exc: Exception | None = None):
-        super().__init__("selected native lifecycle sandbox unavailable")
-        self.diagnostic: dict[str, Any] = {"stage": stage}
-        if exit_code is not None:
-            self.diagnostic["exit_code"] = exit_code
-        if exc is not None:
-            self.diagnostic["exception_type"] = type(exc).__name__
-            for key in ("errno", "winerror"):
-                value = getattr(exc, key, None)
-                if type(value) is int:
-                    self.diagnostic[key] = value
 
 
 def select_context(repo_root: str | Path, *, mei_root: str | Path, remote: str | None = None) -> dict[str, Any]:
@@ -403,67 +336,13 @@ def _continuity_check(state, *, event, checkpoint_allowed, source=None, selectio
                 "Do not save or take over: this reader has no matching enrolled checkpoint grant or the context "
                 "requires explicit recovery. Read-only verification is allowed; checkpointing needs separately valid "
                 "writer ownership and state, never a Full Access assumption.")
+            if readable:
+                instructions.append(
+                    "If the user expects checkpoints or a later handoff, explain this blocker before substantial work "
+                    "and use the installed handoff guidance to identify separately authorized next steps. "
+                    "Do not block unrelated work solely because checkpointing is unavailable.")
     check["instructions"] = instructions
     return check
-
-
-def _sandboxed_lifecycle(args: argparse.Namespace, envelope: dict[str, Any], host: str, actual_home: Path,
-                         context_id: str) -> dict[str, Any] | None:
-    """Explicit writer selection, invocation-local native filesystem grant."""
-    config = _local_config(args.mei_root)
-    profile = config.get("host", {}).get("continuity_lifecycle_profile")
-    attached = _attachment(args.mei_root, args.repo_root)
-    if attached:
-        writer = attached.get("writer")
-        if not writer or writer != {"host": host, "session_id": envelope.get("session_id")}:
-            return None
-        profile = "mei-worker"
-    if profile is None or profile is False:
-        return None
-    if profile != ("mei-worker" if attached else "mei-continuity-writer"):
-        raise ContinuityError("unsupported lifecycle writer selection")
-    executable = Path(config.get("paths", {}).get("codex_cli", ""))
-    if not executable.is_absolute() or not executable.is_file():
-        raise ContinuityError("native lifecycle sandbox executable is unavailable")
-    if __package__:
-        from .check_continuity import repo_id_for
-    else:
-        from check_continuity import repo_id_for
-    if attached and context_id != attached["context_id"]:
-        raise ContinuityError("lifecycle context differs from attachment")
-    if attached:
-        directory = _safe_relative_path(args.mei_root,
-            f"memory/continuity/{repo_id_for(args.repo_root)}/{context_id}", "context")
-        command = _native_sandbox_command(executable, args.repo_root, directory)
-    else:
-        # Legacy opt-in keeps its reviewed grant; never expand it from a label.
-        command = [str(executable), "sandbox", "-P", profile, "-C", str(args.repo_root)]
-    selected_config = config.get("host", {}).get(f"codex_config_profile_{host}")
-    if selected_config:
-        command.extend(["--profile", selected_config])
-    command.extend(["--", sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()),
-                    "--repo-root", str(args.repo_root), "--mei-root", str(args.mei_root), "--host", host, "--lifecycle-child"])
-    if context_id:
-        command.extend(["--context-id", context_id])
-    metadata = {key: envelope[key] for key in ("hook_event_name", "cwd", "session_id", "trigger") if key in envelope}
-    try:
-        child = subprocess.run(command, input=json.dumps(metadata), capture_output=True, text=True, encoding="utf-8",
-                               timeout=10, env=dict(os.environ, CODEX_HOME=str(actual_home), PYTHONDONTWRITEBYTECODE="1"))
-    except subprocess.TimeoutExpired as exc:
-        raise _LifecycleFailure("timeout", exc=exc) from None
-    except UnicodeError as exc:
-        raise _LifecycleFailure("response", exc=exc) from None
-    except (OSError, ValueError) as exc:
-        raise _LifecycleFailure("launch", exc=exc) from None
-    if child.returncode:
-        raise _LifecycleFailure("exit", exit_code=child.returncode)
-    try:
-        wire = json.loads(child.stdout)
-    except (ValueError, TypeError) as exc:
-        raise _LifecycleFailure("response", exc=exc) from None
-    if not isinstance(wire, dict) or not isinstance(wire.get("continue"), bool):
-        raise _LifecycleFailure("response")
-    return wire
 
 
 def handoff_status(repo_root: Path, state: dict[str, Any], *, mei_root: Path) -> dict[str, Any]:
@@ -606,22 +485,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--writer-thread-id", help="Optional: restrict lifecycle writes to one native thread.")
     parser.add_argument("--codex-home", type=Path, help="Optional: restrict lifecycle writes to one CODEX_HOME.")
     parser.add_argument("--diagnose", action="store_true", help="Read-only host/context/memory diagnostics; no hook input or writes.")
-    parser.add_argument("--lifecycle-child", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--diagnostic-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     actual_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     home_matches = not args.codex_home or actual_home.resolve() == args.codex_home.resolve()
     host = args.host if args.host != "auto" else _host_for_home(args.mei_root, actual_home)
-    if args.diagnostic_child:
-        try:
-            envelope = json.loads(sys.stdin.buffer.read(8193))
-            if not isinstance(envelope, dict) or args.repo_root is None:
-                raise ValueError("invalid metadata")
-            result = _event_receipt(args, envelope, host)
-        except (ValueError, OSError, TypeError):
-            result = "invalid_metadata"
-        print(json.dumps({"diagnostics": result}))
-        return 0
     if args.diagnose:
         try:
             repository = args.repo_root or Path.cwd()
@@ -674,8 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         # Preserve the validated selection in parent diagnostic receipts too;
         # native hooks normally omit the optional --context-id argument.
         args.context_id = context_id
-        if not args.lifecycle_child:
-            _event_receipt(args, envelope, host)
+        _event_receipt(args, envelope, host)
         if event in READ_EVENTS:
             state = None
             context: dict[str, Any] = {"host": host, "codex_home": str(actual_home)}
@@ -685,9 +551,8 @@ def main(argv: list[str] | None = None) -> int:
                 "effective_permissions": "not_inspected",
             }
             attached = _attachment(args.mei_root, args.repo_root)
-            context["lifecycle_writer"] = ("attached_context_worker" if attached and attached.get("writer")
-                else "not_selected" if attached else
-                _local_config(args.mei_root).get("host", {}).get("continuity_lifecycle_profile", "not_selected"))
+            context["lifecycle_writer"] = ("attached_writer" if attached and attached.get("writer")
+                else "not_selected")
             if context_id:
                 try:
                     state = read_context(args.repo_root, context_id, host=host, mei_root=args.mei_root)
@@ -705,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
                     if _direct_vault(args.mei_root) else {"status": "manual_sync_required"})
             context["authority"] = "Transient task context only; current user instructions provide authorization."
             context["continuity_check"] = _continuity_check(
-                state, event=event, checkpoint_allowed=bool(attached and
+                state, event=event, checkpoint_allowed=bool(attached and host == _host_for_home(args.mei_root, actual_home) and
                     home_matches and (not args.writer_thread_id or args.writer_thread_id == envelope.get("session_id")) and
                     attached.get("context_id") == context_id and
                     attached.get("writer") == {"host": host, "session_id": envelope.get("session_id")}),
@@ -736,7 +601,8 @@ def main(argv: list[str] | None = None) -> int:
                 needs_save = state["status"] == "dirty" and owns_state
                 attached = _attachment(args.mei_root, args.repo_root)
                 if attached:
-                    needs_save = needs_save and attached.get("writer") == {"host": host, "session_id": session}
+                    needs_save = (needs_save and host == _host_for_home(args.mei_root, actual_home) and
+                                  attached.get("writer") == {"host": host, "session_id": session})
                 reason = ("current_writer_dirty" if needs_save else
                           "explicit_recovery_required" if state["status"] in {"needs_reconcile", "conflict", "stale"} else
                           "another_writer" if state["status"] == "dirty" else "no_save_required")
@@ -761,19 +627,14 @@ def main(argv: list[str] | None = None) -> int:
                     )
         else:
             session = envelope.get("session_id")
-            if context_id and not args.lifecycle_child and not (args.writer_thread_id or args.codex_home):
-                wire = _sandboxed_lifecycle(args, envelope, host, actual_home, context_id)
-                if wire is not None:
-                    _emit(args, envelope, host, wire)
-                    return 0
-            selected_profile = os.environ.get("CODEX_PERMISSION_PROFILE")
-            explicit_legacy_writer = bool(args.writer_thread_id or args.codex_home) and selected_profile in {"mei-maintainer", "mei-continuity-writer"}
-            is_writer = (args.lifecycle_child or explicit_legacy_writer) and home_matches and isinstance(session, str) and bool(session) and (
+            explicit_legacy_writer = bool(args.writer_thread_id)
+            attached = _attachment(args.mei_root, args.repo_root)
+            attached_writer = bool(attached and attached.get("context_id") == context_id and
+                host == _host_for_home(args.mei_root, actual_home) and
+                attached.get("writer") == {"host": host, "session_id": session})
+            is_writer = (attached_writer or (not attached and explicit_legacy_writer)) and home_matches and isinstance(session, str) and bool(session) and (
                 not args.writer_thread_id or session == args.writer_thread_id
             )
-            attached = _attachment(args.mei_root, args.repo_root)
-            if attached:
-                is_writer = is_writer and attached.get("writer") == {"host": host, "session_id": session}
             if not context_id:
                 # No selected context: nothing to gate or record. Never create one from a hook.
                 wire = {"continue": True, "suppressOutput": True} if event == "UserPromptSubmit" else {
@@ -813,8 +674,6 @@ def main(argv: list[str] | None = None) -> int:
         if startup:
             message += (" Before the next task action, inspect continuity read-only. Do not resume task mutations "
                         "from an unverified handoff, automatically reconcile or change permissions; report an unresolved blocker once.")
-        if isinstance(exc, _LifecycleFailure):
-            message += " " + json.dumps(exc.diagnostic)
         wire = {"continue": automatic or startup or event in {"UserPromptSubmit", STOP_EVENT}, "systemMessage": message}
         if event == "SessionStart":
             wire["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": json.dumps({

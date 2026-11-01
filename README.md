@@ -74,11 +74,10 @@ All current diagrams use **Light only, 2048 × 1320**. HTML supports search, foc
 
 | Mode | Use it when | Boundary |
 | --- | --- | --- |
-| `mei-project` | Doing ordinary work in another project. | Mei is read-only except one eligible new redacted trajectory in `trajectories/inbox`. |
-| `mei-personal-memory` | Explicitly recording a reviewed, new low-risk preference, project or feedback note. | No existing-note overwrite, relation edit, canonical promotion or host configuration change. |
-| `mei-maintainer` | Performing an explicitly scoped Mei maintenance or Curator task. | Proposals, current hashes and approval still govern existing memory changes; no automatic promotion or access to unrelated projects. |
+| Full Access | When the user chooses broad filesystem and network access for a session. | The host no longer provides the workspace-only sandbox boundary; explicit task scope and Mei validation still apply. |
+| `mei-maintainer` | Optional custom profile for a scoped Mei maintenance or Curator task. | Effective roots depend on the host; proposals, current hashes and approval still govern memory changes. |
 
-These are local command/filesystem modes, not interchangeable feature switches. `setup` and `attach` do not add persistent per-context profiles. Full Access, if separately selected in the host, does not bypass Mei's writer ownership, review or CAS checks. A profile name or environment variable is not evidence of effective isolation.
+Only `mei-maintainer` is a Mei-specific profile. Other modes are host capabilities, not Mei feature switches. Skills do not grant or enforce filesystem permissions. Full Access does not bypass Mei's writer ownership, review or CAS checks. A profile name or environment variable is not evidence of effective isolation.
 
 ## Start here
 
@@ -232,10 +231,9 @@ Each host retains its configuration, authentication, sessions, SQLite, locks, ca
 | --- | --- |
 | paths.mei_root / memory_root | The checkout and its single canonical Markdown root. |
 | paths.codex_home_gui1 / codex_home_gui2 | Identify GUI1 and GUI2 homes; these fields do not grant access. |
-| paths.codex_cli / skills_root | Machine-local native CLI and installed personal Skills. |
+| paths.skills_root | Machine-local installed personal Skills. |
 | host.memory_injection | False disables bounded memory injection without deleting data. |
 | local/attachments/<repo-id>.json | Explicit context and host/session writer binding, not a permission profile. |
-| host.codex_config_profile_gui1 / codex_config_profile_gui2 | Optional host-specific configuration layer; omit when the effective settings are already in the base config. |
 | continuity.selected_contexts | Explicit verified `repo-id = "context-id"` binding when multiple contexts are active. Never inferred from a writable path. |
 
 Named permissions use `[permissions.<name>]` and `default_permissions`. `--profile` selects a separate configuration layer, not a permission profile. Check the installed CLI's help and [official configuration documentation](https://learn.chatgpt.com/docs/config-file/config-basic). AGENTS, environment variables and session names are not ACL evidence.
@@ -267,7 +265,7 @@ Diagnostics do not modify contexts or read transcripts. `--host` labels a surfac
    existing locked writer and backs up/rebases only old index technical fields;
    no old semantic project is rewritten. Existing context IDs must be explicit.
    Attach changes only Mei enrollment/context files, never either host config.
-   Native sandbox initialization may still require a scoped user approval.
+   Host permissions still determine whether the requested operation can run.
 
 Re-running either layer is a no-op when unchanged. No resident service, package
 installation or background model is needed. Default role is observer. To enroll
@@ -277,36 +275,20 @@ identifies the writer host; it never edits that host's config.
 A foreign writer is not overwritten; `--takeover` requires explicit
 authorization and clean state. This is a
 cooperative lifecycle gate, not an OS lock preventing arbitrary edits by another
-agent. CAS/locks still protect continuity writes. The ordinary project grant
-stays unchanged. Each native worker receives a command-local `mei-worker`
-grant: `:read-only`, exactly one writable context directory, network disabled.
-It is not saved in `config.toml` or added to the permission menu. Existing
-attachment profile fields remain readable but no longer select a sandbox.
-Handoffs no longer need matching profile names in both host homes.
+agent. CAS/locks still protect continuity writes. Existing attachment profile
+fields remain readable but no longer select a sandbox. Mei does not create a
+worker profile; the host's selected permissions apply to the process.
 Writer publication rechecks the context under its lifecycle/save lock; queued
 saves and lifecycle events recheck the attachment after acquiring that lock.
 A former writer cannot silently publish an already queued cooperative save
 after a clean-state transfer. Arbitrary direct filesystem access is separate.
 
 The installed continuity save entrypoint dispatches enrolled projects through
-`mei.py save` with fresh snapshot and the current agent's bounded project
-  payload. The caller validates the bounded schema/snapshot and project-relative
-  file references before native startup; the locked writer revalidates them.
-  External Mei/Skill source paths belong in bounded decisions, not
-  `stable_refs.file`, which may not escape the selected project.
-  The caller reads capped JSON files and transfers the input over stdin,
-so the inner context-only sandbox does not need access to the outer sandbox's
-private temporary directory. Failure reports expose only fixed error codes and
-stages, not raw child errors or summaries; no broader fallback is attempted.
-Known native initialization failures, including restricted-token or Windows
-desktop creation, are
-reported separately from writer rejection. A scoped native approval must remain
-user-owned; rerun only the approved self-contained operation with fresh inputs,
-not a command referencing another sandbox's temporary files. The inner context
-profile stays unchanged.
-The save child receives the caller's already validated actual home explicitly,
-including when CODEX_HOME was absent and the default home was used; the parent
-environment is unchanged and another host is never selected as a fallback.
+`mei.py save` with a fresh snapshot and the current agent's bounded project
+payload. The caller validates the actual host/session, bounded schema/snapshot
+and project-relative file references; the locked writer revalidates them.
+External Mei/Skill paths belong in bounded decisions, not `stable_refs.file`.
+The host's permissions apply directly; a denied save stops without fallback.
 An automatic compact Hook cannot synthesize unsaved reasoning. Stop
 requests one supplemental save only from the matching dirty writer, never a
 foreign/recovery context; SessionStart (source=compact) injects the last valid
@@ -325,6 +307,8 @@ save changed bounded fields before the next long phase, with a fresh snapshot
 and readback, rather than relying only on Stop. Observer, recovery and terminal
 states never receive checkpoint permission. Successful checks need no user
 verification prompt; unresolved evidence or authorization gaps are reported once.
+When a task is expected to need a handoff, an observer reports its writer or
+recovery prerequisite before substantial work; unrelated work is not blocked.
 These are same-agent instructions, not an OS-level tool gate or a guarantee of
 saving reasoning before every mid-turn compact. No transcript reader, background
 model, new profile or automatic reconcile is introduced; existing recovery debt
@@ -334,14 +318,15 @@ the hook does not require enrollment or block its ordinary authorized work.
 Prompt submission conservatively marks the enrolled writer dirty, even for a
 read-only prompt. A resulting Stop request never overrides a no-write user
 instruction; an observer is preferable for repeated read-only inspections.
-If the tool's outer sandbox denies native runtime initialization, save reports
-a bounded failure reason (such as `runtime_cap_sid_unavailable`) and stops.
-Any native approval belongs to the user; no wider fallback is selected.
+If the host rejects a command before it starts, for example because its Windows
+sandbox cannot enforce split writable roots, no Mei operation has run. Use the
+host's supported permission controls; a Skill cannot grant access or treat a
+permission change as authorization for a save or writer transfer.
 
 `python <Mei>/scripts/mei.py status --repo-root <actual-git-root>` is read-only.
 It reports context, writer, source-qualified permission labels and the latest
-metadata-only event receipts per repo/host. Diagnostics use the same command-local
-worker with only `local/hook-events` writable; denied recording is surfaced.
+metadata-only event receipts per repo/host. Diagnostics use the host's current
+permissions; denied recording is surfaced.
 The one-off `_hook_diagnostics` writer and automatic external Obsidian
 projection worker are retired; historical receipts stay untouched. Direct-root
 vault checks remain read-only; external projections use explicit Obsidian sync.
@@ -365,7 +350,7 @@ A reusable one-message project request is:
 The shared adapter supports SessionStart, UserPromptSubmit, PreCompact, PostCompact and Stop:
 
 - SessionStart supplies bounded memory, the selected task snapshot and an agent recovery check, including source=compact. Ambiguous selection requires a human choice; no context is auto-created.
-- UserPromptSubmit marks dirty state only through the selected native writer and never saves the prompt.
+- UserPromptSubmit marks dirty state only for the selected writer and never saves the prompt.
 - Manual compact may stop on dirty state. Automatic compact fails open and records reconciliation debt.
 - PostCompact rereads state for UI/event-stream diagnostics; model injection uses SessionStart(source=compact). Direct-root Obsidian operation needs no note projection.
 - Stop may ask the current agent for one supplemental handoff, guarded by `stop_hook_active`. This uses `decision: "block"` with a continuation `reason`, **not** `continue: false`, which ends the turn. It reads no transcript, starts no separate model and does not complete the task.
@@ -534,7 +519,7 @@ python scripts/memory.py doctor
 python scripts/validate_repository.py
 ```
 
-Ordinary projects use `mei-project`: Mei is read-only except one eligible new redacted trajectory. `mei-maintainer` covers only the selected maintenance task, not credentials, other repositories, Git publication or automatic promotion. Agent rules, user records, host paths, local configuration, logs and screenshots/receipts stay out of public Git. Ignore rules do not untrack existing sensitive files; those require separate reviewed action.
+Ordinary project work may save explicitly authorized continuity and one eligible redacted trajectory, not automatically curate memory or Skills. `mei-maintainer` covers a selected maintenance task, not unrelated projects, Git publication or automatic promotion. Full Access is broad host access, not additional task authorization. Agent rules, user records, host paths, local configuration, logs and screenshots/receipts stay out of public Git. Ignore rules do not untrack existing sensitive files; those require separate reviewed action.
 
 ## Development and verification
 

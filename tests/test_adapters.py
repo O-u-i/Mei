@@ -30,7 +30,7 @@ class TestHostEvents(unittest.TestCase):
         root.mkdir(parents=True)
         return ContinuityFixture(root)
 
-    def host_event(self, fixture, event, *, selected_home=None, observed_home=None, **metadata):
+    def host_event(self, fixture, event, *, selected_home=None, observed_home=None, profile="mei-maintainer", **metadata):
         envelope = dict(
             cwd=str(fixture.repo), session_id="selected-tui", hook_event_name=event,
             transcript_path=str(fixture.root / "must-not-read.jsonl"),
@@ -42,7 +42,10 @@ class TestHostEvents(unittest.TestCase):
         if selected_home:
             command.extend(["--codex-home", str(selected_home)])
         env = os.environ.copy()
-        env["CODEX_PERMISSION_PROFILE"] = "mei-maintainer"
+        if profile is None:
+            env.pop("CODEX_PERMISSION_PROFILE", None)
+        else:
+            env["CODEX_PERMISSION_PROFILE"] = profile
         if observed_home:
             env["CODEX_HOME"] = str(observed_home)
         return subprocess.run(
@@ -91,6 +94,14 @@ class TestHostEvents(unittest.TestCase):
         clean = self.host_event(fixture, "PreCompact", trigger="manual")
         self.assertEqual(clean.returncode, 0, clean.stderr)
         self.assertTrue(json.loads(clean.stdout)["continue"])
+
+    def test_explicit_legacy_writer_needs_no_named_permission_profile(self):
+        from continuity_adapters import read_tui_context
+
+        fixture = self.make_fixture()
+        child = self.host_event(fixture, "UserPromptSubmit", profile=None)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)["status"], "dirty")
 
     def test_native_automatic_compact_fails_open_on_workspace_mismatch_without_a_write(self):
         from continuity_adapters import read_tui_context
@@ -171,15 +182,20 @@ class TestHostEvents(unittest.TestCase):
         observer = json.loads(observer["hookSpecificOutput"]["additionalContext"])["continuity_check"]
         self.assertFalse(observer["checkpoint_allowed"])
         self.assertIn("Do not save or take over", " ".join(observer["instructions"]))
+        self.assertIn("before substantial work", " ".join(observer["instructions"]))
         from continuity_adapters import main
         envelope = {"cwd": str(fixture.repo), "session_id": "selected-tui", "hook_event_name": "SessionStart"}
         stdout = io.StringIO()
-        with patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), redirect_stdout(stdout):
+        home = fixture.root / "gui2-home"
+        with patch("continuity_adapters._host_for_home", return_value="gui2"), \
+                patch.dict(os.environ, CODEX_HOME=str(home)), \
+                patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), redirect_stdout(stdout):
             self.assertEqual(main(["--repo-root", str(fixture.repo), "--mei-root", str(fixture.mei), "--host", "gui2"]), 0)
         writer = json.loads(json.loads(stdout.getvalue())["hookSpecificOutput"]["additionalContext"])["continuity_check"]
         self.assertTrue(writer["checkpoint_allowed"])
         self.assertIn("After a meaningful task milestone", " ".join(writer["instructions"]))
         self.assertIn("handoff_saved", " ".join(writer["instructions"]))
+        self.assertNotIn("before substantial work", " ".join(writer["instructions"]))
 
     def test_post_compact_invalid_or_ambiguous_context_does_not_suggest_resume(self):
         fixture = self.make_fixture()
@@ -327,103 +343,52 @@ class TestHostEvents(unittest.TestCase):
 
 
 class TestLifecycleDiagnostics(unittest.TestCase):
-    """Exercise the real parent dispatch, never a native sandbox or writer."""
-
-    def setUp(self):
-        self.root = ROOT / ".tmp" / "host-tests" / uuid.uuid4().hex
-        self.root.mkdir(parents=True)
-        self.native = self.root / "native.exe"
-        self.native.write_bytes(b"mock only")
-        self.config = {
-            "paths": {"codex_cli": str(self.native)},
-            "host": {"continuity_lifecycle_profile": "mei-continuity-writer",
-                     "codex_config_profile_tui": "relay"},
-        }
-        self.secret = "PRIVATE-SYNTHETIC-MARKER"
-
     def invoke(self, outcome, *, event="PreCompact", trigger="manual", raises=False):
         from continuity_adapters import main
 
-        envelope = {"hook_event_name": event, "trigger": trigger, "cwd": str(self.root),
-                    "session_id": "fixture-session", "prompt": self.secret,
-                    "transcript_path": self.secret}
-        stdout, stderr = io.StringIO(), io.StringIO()
-        before = {p: p.read_bytes() for p in self.root.iterdir()}
-        with patch("continuity_adapters._local_config", return_value=self.config), \
-                patch("check_continuity.repo_id_for", return_value="repo-" + "a" * 32), \
-                patch("continuity_adapters.subprocess.run", **{
-                    "side_effect" if raises else "return_value": outcome}) as run, \
-                patch("sync_continuity.handle_lifecycle_event") as writer, \
+        root = ROOT / ".tmp" / "host-tests" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        fixture = ContinuityFixture(root)
+        local = fixture.mei / "local"
+        local.mkdir()
+        home = root / "gui1-home"
+        home.mkdir()
+        (local / "paths.toml").write_text(f"[paths]\ncodex_home_gui1 = '{home}'\n", encoding="utf-8")
+        write_json(local / f"attachments/{fixture.repo_id}.json", {
+            "repo_id": fixture.repo_id, "repo_root": str(fixture.repo.resolve()), "context_id": "shared",
+            "writer": {"host": "gui1", "session_id": "fixture-session"},
+        })
+        secret = "PRIVATE-SYNTHETIC-MARKER"
+        envelope = {"hook_event_name": event, "trigger": trigger, "cwd": str(fixture.repo),
+                    "session_id": "fixture-session", "prompt": secret, "transcript_path": secret}
+        stdout = io.StringIO()
+        before = {p: p.read_bytes() for p in fixture.context_dir.iterdir() if p.is_file()}
+        with patch("sync_continuity.handle_lifecycle_event", **{
+                    "side_effect" if raises else "return_value": outcome}) as writer, \
                 patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), \
-                patch.dict(os.environ, CODEX_HOME=str(self.root / "tui-home"), PRIVATE_TEST_ENV=self.secret), \
-                redirect_stdout(stdout), redirect_stderr(stderr):
-            code = main(["--mei-root", str(self.root), "--context-id", "fixture-context", "--host", "tui"])
+                patch.dict(os.environ, CODEX_HOME=str(home)), redirect_stdout(stdout):
+            code = main(["--mei-root", str(fixture.mei), "--host", "gui1"])
         self.assertEqual(code, 0)
-        self.assertEqual(stderr.getvalue(), "")
-        self.assertNotIn(self.secret, stdout.getvalue())
-        writer.assert_not_called()
-        self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
-        return json.loads(stdout.getvalue()), run
+        self.assertNotIn(secret, stdout.getvalue())
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        return json.loads(stdout.getvalue()), writer, secret
 
-    def test_failure_stages_are_allowlisted_and_preserve_event_gates(self):
-        denied = PermissionError(13, self.secret, self.secret)
-        denied.winerror = 5
-        cases = [
-            (denied, True, {"stage": "launch", "exception_type": "PermissionError", "errno": 13, "winerror": 5}),
-            (subprocess.TimeoutExpired([self.secret], 10, output=self.secret, stderr=self.secret), True,
-             {"stage": "timeout", "exception_type": "TimeoutExpired"}),
-            (SimpleNamespace(returncode=23, stdout=self.secret, stderr=self.secret), False,
-             {"stage": "exit", "exit_code": 23}),
-            (SimpleNamespace(returncode=0, stdout=self.secret, stderr=self.secret), False,
-             {"stage": "response", "exception_type": "JSONDecodeError"}),
-            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, self.secret), True,
-             {"stage": "response", "exception_type": "UnicodeDecodeError"}),
-            (ValueError(self.secret), True, {"stage": "launch", "exception_type": "ValueError"}),
-        ]
-        for outcome, raises, expected in cases:
-            for event, trigger, allow in (("PreCompact", "manual", False),
-                                           ("PreCompact", "auto", True),
-                                           ("UserPromptSubmit", "manual", True)):
-                with self.subTest(diagnostic=expected, event=event, trigger=trigger):
-                    wire, run = self.invoke(outcome, event=event, trigger=trigger, raises=raises)
-                    self.assertEqual(set(wire), {"continue", "systemMessage"})
-                    self.assertEqual(wire["continue"], allow)
-                    prefix = "Mei continuity unavailable; inspect the selected pair. "
-                    self.assertTrue(wire["systemMessage"].startswith(prefix))
-                    diagnostic = json.loads(wire["systemMessage"][len(prefix):])
-                    self.assertEqual(diagnostic, expected)
-                    self.assertEqual(run.call_count, 1)
+    def test_direct_writer_failure_preserves_event_gates_without_private_details(self):
+        for event, trigger, allow in (("PreCompact", "manual", False),
+                                      ("PreCompact", "auto", True),
+                                      ("UserPromptSubmit", "manual", True)):
+            with self.subTest(event=event, trigger=trigger):
+                wire, writer, _ = self.invoke(
+                    ContinuityError("PRIVATE-SYNTHETIC-MARKER"), event=event, trigger=trigger, raises=True)
+                self.assertEqual(wire["continue"], allow)
+                self.assertIn("Mei continuity unavailable", wire["systemMessage"])
+                writer.assert_called_once()
 
-    def test_invalid_response_shapes_remain_blocked(self):
-        for content in ('[]', '{}', '{"continue":1}', '{"continue":"true"}', 'null'):
-            with self.subTest(content=content):
-                wire, _ = self.invoke(SimpleNamespace(returncode=0, stdout=content, stderr=self.secret))
-                self.assertFalse(wire["continue"])
-                self.assertTrue(wire["systemMessage"].endswith('{"stage": "response"}'))
-
-    def test_unrelated_errors_do_not_expose_exception_details(self):
-        with patch("continuity_adapters._sandboxed_lifecycle", side_effect=ContinuityError(self.secret)):
-            wire, run = self.invoke(None)
-        self.assertEqual(wire, {"continue": False,
-                                "systemMessage": "Mei continuity unavailable; inspect the selected pair."})
-        run.assert_not_called()
-
-    def test_valid_response_and_native_command_contract_are_unchanged(self):
-        for allow in (True, False):
-            expected = {"continue": allow, "systemMessage": "synthetic child response"}
-            wire, run = self.invoke(SimpleNamespace(returncode=0, stdout=json.dumps(expected), stderr=self.secret))
-            self.assertEqual(wire, expected)
-            command = run.call_args.args[0]
-            self.assertEqual(command[:8], [str(self.native), "sandbox", "-P", "mei-continuity-writer",
-                                          "-C", str(self.root), "--profile", "relay"])
-            self.assertIn("--lifecycle-child", command)
-            self.assertEqual(command[-2:], ["--context-id", "fixture-context"])
-            options = run.call_args.kwargs
-            self.assertEqual(options["timeout"], 10)
-            self.assertEqual(options["env"]["CODEX_HOME"], str(self.root / "tui-home"))
-            self.assertEqual(json.loads(options["input"]), {
-                "hook_event_name": "PreCompact", "trigger": "manual", "cwd": str(self.root),
-                "session_id": "fixture-session"})
+    def test_direct_writer_receives_only_lifecycle_metadata(self):
+        wire, writer, secret = self.invoke({"allow": True, "status": "dirty", "generation": 1})
+        self.assertTrue(wire["continue"])
+        self.assertNotIn(secret, repr(writer.call_args))
+        self.assertEqual(writer.call_args.kwargs["writer_session_id"], "gui1-fixture-session")
 
 
 class TestAdapters(unittest.TestCase):
@@ -593,7 +558,7 @@ class TestSharedHomes(unittest.TestCase):
         from continuity_adapters import read_gui_context
 
         fixture = self.make_fixture()
-        writer = ["--codex-home", str(fixture.root / "tui-home")]
+        writer = ["--codex-home", str(fixture.root / "tui-home"), "--writer-thread-id", "any-thread"]
         self.run_hook(fixture, "UserPromptSubmit", home=fixture.root / "tui-home", extra=writer)
         dirty = read_gui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         self.assertEqual(dirty["status"], "dirty")
@@ -602,6 +567,15 @@ class TestSharedHomes(unittest.TestCase):
         auto = self.run_hook(fixture, "PreCompact", home=fixture.root / "gui-home", extra=writer, trigger="auto")
         self.assertTrue(auto["continue"])
         self.assertEqual(read_gui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), dirty)
+
+    def test_legacy_home_without_thread_selection_cannot_write(self):
+        from continuity_adapters import read_gui_context
+
+        fixture = self.make_fixture()
+        home = fixture.root / "tui-home"
+        before = read_gui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
+        self.run_hook(fixture, "UserPromptSubmit", home=home, extra=["--codex-home", str(home)])
+        self.assertEqual(read_gui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
     def test_injection_rollback_switch_removes_memory_but_keeps_continuity(self):
         fixture = self.make_fixture()
@@ -632,28 +606,6 @@ class TestSharedHomes(unittest.TestCase):
         payload = json.loads(wire["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(payload["memory"]["root"], str(personal.resolve()))
         self.assertIn("Configured root marker", payload["memory"]["text"])
-
-    def test_native_lifecycle_uses_selected_sandbox_and_forwards_metadata_only(self):
-        from continuity_adapters import _sandboxed_lifecycle
-
-        fixture = self.make_fixture()
-        native = fixture.root / "native.exe"
-        native.write_bytes(b"synthetic path only; subprocess is mocked")
-        (fixture.mei / "local").mkdir()
-        (fixture.mei / "local/paths.toml").write_text(
-            f"[paths]\ncodex_cli = '{native}'\n[host]\ncontinuity_lifecycle_profile = 'mei-continuity-writer'\n", encoding="utf-8")
-        args = SimpleNamespace(mei_root=fixture.mei, repo_root=fixture.repo)
-        envelope = {"cwd": str(fixture.repo), "session_id": "synthetic-session", "hook_event_name": "UserPromptSubmit",
-                    "prompt": "Never forward raw prompt text.", "transcript_path": "never-read.jsonl"}
-        with patch("continuity_adapters.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout='{"continue":true}')) as run:
-            result = _sandboxed_lifecycle(args, envelope, "gui", fixture.root / "gui-home", fixture.context_id)
-        self.assertTrue(result["continue"])
-        command = run.call_args.args[0]
-        self.assertEqual(command[1:4], ["sandbox", "-P", "mei-continuity-writer"])
-        self.assertIn("--lifecycle-child", command)
-        metadata = json.loads(run.call_args.kwargs["input"])
-        self.assertNotIn("prompt", metadata)
-        self.assertNotIn("transcript_path", metadata)
 
     def test_external_vault_requires_explicit_sync_without_a_projection_worker(self):
         fixture = self.make_fixture()
