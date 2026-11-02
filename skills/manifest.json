@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "skills": [
+    {
+      "id": "mei-continuity",
+      "install": "knowledge-governance/mei-continuity",
+      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "references/handoff.md", "scripts/entry.py"]
+    },
+    {
+      "id": "mei-curator",
+      "install": "knowledge-governance/mei-curator",
+      "files": ["SKILL.md", "agents/openai.yaml", "references/proposal-cases.md", "scripts/entry.py"]
+    },
+    {
+      "id": "mei-maintenance",
+      "install": "knowledge-governance/mei-maintenance",
+      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "references/permissions.md", "scripts/entry.py"]
+    },
+    {
+      "id": "mei-memory",
+      "install": "knowledge-governance/mei-memory",
+      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "scripts/entry.py"]
+    },
+    {
+      "id": "mei-obsidian",
+      "install": "knowledge-governance/mei-obsidian",
+      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "scripts/entry.py"]
+    },
+    {
+      "id": "mei-rule-governance",
+      "install": "knowledge-governance/mei-rule-governance",
+      "files": ["SKILL.md"]
+    },
+    {
+      "id": "mei-skill-router",
+      "install": "mei-skill-router",
+      "files": ["SKILL.md"]
+    }
+  ]
+}

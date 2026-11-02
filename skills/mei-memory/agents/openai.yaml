@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mei Memory"
+  short_description: "Draft and review scoped Mei memory"
+  default_prompt: "Use $mei-memory to prepare and preview one Mei memory proposal."
+policy:
+  allow_implicit_invocation: true

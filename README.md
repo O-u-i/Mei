@@ -99,6 +99,36 @@ Review Git-ignored `local/paths.toml`; its portable template is [local/paths.exa
 4. Run migration only after explicit approval for the actual user data. Fixture validation is not that approval.
 5. Rebuild derived indexes during explicit maintenance and validate the repository. Never edit an index to conceal an invalid note.
 
+### Install and maintain Mei Skills
+
+The seven reusable Mei Skill packages are versioned in [skills/](skills/), with
+an exact public file/install-path manifest in [skills/manifest.json](skills/manifest.json).
+Runtime copies live under the private `skills_root` configured in
+`local/paths.toml`; personal Skills, memory, local paths and generated registries
+are not part of the public packages. See [Skill policy](policies/skill-policy.md).
+
+```powershell
+python scripts/sync_skills.py status
+python scripts/sync_skills.py sync --all --direction to-local
+# Review the plan; use its actual plan_sha256, not this placeholder.
+python scripts/sync_skills.py sync --all --direction to-local --apply --expect-plan <reviewed-plan-sha256>
+```
+
+Use `--skill mei-continuity` instead of `--all` for a single package. After a
+reviewed runtime edit, use `--direction to-repo` to import it. Both directions
+check the shared local hash baseline, reject conflicts/unknown files/deletions,
+preserve backups and independently read back complete packages. They update
+only the selected local Skill registrations; hooks, root-pointer setup, host
+permissions and memory are separate operations. New payload files need an
+explicit manifest/privacy review. After initial synchronization, repository
+validation rejects drift between source and runtime copies. The maintenance
+Skill also exposes these commands through `entry.py sync-skills ...`.
+
+Selecting `mei-continuity` without an operation defaults to read-only inspection.
+A continuity diagnosis does not resume a saved project or authorize recovery;
+no additional prompt is needed to establish that boundary. A saved task resumes
+only when the current user request asks for it, after fresh readback.
+
 ## Daily operations
 
 ### Read, search and diagnose
@@ -255,9 +285,9 @@ Diagnostics do not modify contexts or read transcripts. `--host` labels a surfac
    Native host discovery/trust remains a user-owned first-time action; setup
    never manufactures a trusted hash or changes the default permission mode.
    Setup writes hooks and a root pointer; it does not install the personal Skill
-   packages themselves. The public checkout works through its Python scripts.
-   Installed Skill examples require separately installed, verified entrypoints
-   under the configured `skills_root`.
+   packages themselves. Install the reviewed [versioned packages](#install-and-maintain-mei-skills)
+   using the sync plan above; the public checkout also works directly through
+   its Python scripts. Verify the installed entrypoints under `skills_root`.
 2. **Once per project:** run `python <Mei>/scripts/mei.py attach --repo-root
    <actual-git-root> --context-id <explicit-id> --goal <current-task-goal>`,
    then `--apply` within the authorized scope. The installed maintenance Skill
@@ -510,6 +540,8 @@ Curator decisions never happen automatically. Memory, context metadata, candidat
 | memory/migration/ | Manifest, pre-upgrade Markdown backups and reports. |
 | registry/ | Generated local indexes/locators and portable public examples. |
 | local/paths.toml | Ignored machine paths and host selections; never embed these in public documentation. |
+| skills/<mei-id>/, skills/manifest.json | Public reusable product Skill source and exact payload/install-path inventory. |
+| local/skill-sync.json, local/setup-backups/ | Private sync baseline and replaced-file backups; never publish. |
 | schemas/, policies/, scripts/, tests/ | Contracts, boundaries, implementation and offline validation. |
 
 ```powershell

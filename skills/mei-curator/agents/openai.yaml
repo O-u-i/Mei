@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mei Curator"
+  short_description: "Review sourced Mei claims and proposals"
+  default_prompt: "Use $mei-curator to review one named Mei trajectory or Obsidian proposal card."
+policy:
+  allow_implicit_invocation: false

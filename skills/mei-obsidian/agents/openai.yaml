@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mei Obsidian"
+  short_description: "Review Mei cards and vault health"
+  default_prompt: "Use $mei-obsidian to preview or inspect a named Mei Obsidian review card."
+policy:
+  allow_implicit_invocation: true

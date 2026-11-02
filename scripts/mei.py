@@ -44,7 +44,7 @@ def _bytes(path):
     return path.read_bytes()
 
 
-def _publish(root, changes, apply):
+def _publish(root, changes, apply, *, preflight=None):
     """Preserve unrelated bytes; CAS and backups before any replacement.
 
     ponytail: no cross-file transaction; backups + idempotent rerun recover an
@@ -56,6 +56,8 @@ def _publish(root, changes, apply):
         result["applied"] = apply
         return result
     with _context_lock(root / "local", 5.0):
+        if preflight is not None:
+            preflight()
         if any(_bytes(path) != old for path, old, _ in pending):
             raise ContinuityError("configuration drift; rerun the plan")
         for path, old, new in pending:

@@ -15,6 +15,7 @@ from normalize_trajectory import normalization_payload
 from rebuild_registry import expected_registry
 from memory_markdown import doctor as markdown_doctor, resolve_memory_root
 from review_proposals import validate_proposal_store
+from sync_skills import sync_skills, validate_sources
 
 
 def check_local_paths(root: Path) -> dict[str, Path]:
@@ -133,6 +134,17 @@ def validate_repository(root: Path = ROOT) -> None:
             if not path.is_relative_to(local_paths["skills_root"]) or not path.is_file() or f"name: {skill['id']}" not in path.read_text(encoding="utf-8"):
                 raise ValueError(f"active skill missing, outside skills_root, or name mismatch: {path}")
     assert_unique_ids(skills, "skill")
+    if (root / "scripts/sync_skills.py").is_file() or (root / "skills/manifest.json").is_file():
+        validate_sources(root)
+        if (root / "local/skill-sync.json").is_file():
+            state = read_json(root / "local/skill-sync.json")
+            enrolled = state.get("packages")
+            if state.get("schema_version") != 1 or not isinstance(enrolled, dict):
+                raise ValueError("invalid local skill sync state")
+            checked = sync_skills(root, skill_ids=list(enrolled))["packages"] if enrolled else []
+            drift = [item["id"] for item in checked if item["status"] != "in_sync"]
+            if drift:
+                raise ValueError("Mei product Skill copies differ; review sync plan: " + ", ".join(drift))
     validate_proposal_store(root)
 
 

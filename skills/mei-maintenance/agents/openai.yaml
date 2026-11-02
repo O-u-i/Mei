@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mei Maintenance"
+  short_description: "Audit and maintain scoped Mei infrastructure"
+  default_prompt: "Use $mei-maintenance to audit one explicitly scoped Mei maintenance change."
+policy:
+  allow_implicit_invocation: false

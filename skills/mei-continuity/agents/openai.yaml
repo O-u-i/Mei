@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mei Continuity"
+  short_description: "Inspect, save or resume scoped Mei handoffs"
+  default_prompt: "Use $mei-continuity to inspect this handoff; save or resume only when requested."
+policy:
+  allow_implicit_invocation: true

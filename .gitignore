@@ -35,6 +35,7 @@
 /scripts/**
 !/scripts/_common.py
 !/scripts/audit_skill.py
+!/scripts/sync_skills.py
 !/scripts/check_public_git.py
 !/scripts/archive_trajectory.py
 !/scripts/init_local.py
@@ -98,6 +99,7 @@
 !/tests/test_review_proposals.py
 !/tests/test_continuity_handoff.py
 !/tests/test_mei.py
+!/tests/test_sync_skills.py
 !/evals/
 !/evals/**/
 /evals/**
@@ -109,7 +111,7 @@
 !/evals/reports/
 !/evals/reports/.gitkeep
 
-# Folder skeleton only. Every specific record or skill file remains local.
+# Folder skeleton only for private records and review artifacts.
 !/memory/
 /memory/**
 !/memory/**/
@@ -118,6 +120,32 @@
 /skills/**
 !/skills/**/
 !/skills/**/.gitkeep
+# Reviewed reusable Mei product source; never allowlist the personal library.
+!/skills/manifest.json
+!/skills/mei-continuity/SKILL.md
+!/skills/mei-continuity/agents/openai.yaml
+!/skills/mei-continuity/references/cases.md
+!/skills/mei-continuity/references/handoff.md
+!/skills/mei-continuity/scripts/entry.py
+!/skills/mei-curator/SKILL.md
+!/skills/mei-curator/agents/openai.yaml
+!/skills/mei-curator/references/proposal-cases.md
+!/skills/mei-curator/scripts/entry.py
+!/skills/mei-maintenance/SKILL.md
+!/skills/mei-maintenance/agents/openai.yaml
+!/skills/mei-maintenance/references/cases.md
+!/skills/mei-maintenance/references/permissions.md
+!/skills/mei-maintenance/scripts/entry.py
+!/skills/mei-memory/SKILL.md
+!/skills/mei-memory/agents/openai.yaml
+!/skills/mei-memory/references/cases.md
+!/skills/mei-memory/scripts/entry.py
+!/skills/mei-obsidian/SKILL.md
+!/skills/mei-obsidian/agents/openai.yaml
+!/skills/mei-obsidian/references/cases.md
+!/skills/mei-obsidian/scripts/entry.py
+!/skills/mei-rule-governance/SKILL.md
+!/skills/mei-skill-router/SKILL.md
 !/trajectories/
 /trajectories/**
 !/trajectories/**/

@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from sync_skills import public_skill_paths, validate_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 
 PUBLIC_FILES = frozenset(
@@ -47,6 +49,8 @@ PUBLIC_FILES = frozenset(
         "schemas/memory-proposal.schema.json",
         "scripts/_common.py",
         "scripts/audit_skill.py",
+        "scripts/sync_skills.py",
+        "skills/manifest.json",
         "scripts/archive_trajectory.py",
         "scripts/check_public_git.py",
         "scripts/check_continuity.py",
@@ -85,13 +89,14 @@ PUBLIC_FILES = frozenset(
         "tests/test_v2_memory.py",
         "tests/test_continuity_handoff.py",
         "tests/test_mei.py",
+        "tests/test_sync_skills.py",
     }
 )
 SKELETON_PATH = re.compile(r"^(?:memory|skills|trajectories|evals|logs)/(?:[^/]+/)*\.gitkeep$")
 
 
 def public_path(path: str) -> bool:
-    return path in PUBLIC_FILES or SKELETON_PATH.fullmatch(path) is not None
+    return path in PUBLIC_FILES or path in public_skill_paths(ROOT) or SKELETON_PATH.fullmatch(path) is not None
 
 
 def git_paths(*args: str) -> set[str]:
@@ -106,9 +111,10 @@ def git_paths(*args: str) -> set[str]:
 
 def main() -> int:
     try:
+        validate_sources(ROOT)
         tracked = git_paths("--cached")
         visible_untracked = git_paths("--others", "--exclude-standard")
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"public Git check failed: {exc}", file=sys.stderr)
         return 1
 
@@ -126,7 +132,7 @@ def main() -> int:
         return 1
 
     print(f"public Git paths valid: {len(tracked)} tracked, {len(visible_untracked)} visible untracked")
-    print("Review staged content manually; path checks cannot detect private text inside allowed files.")
+    print("Skill portability/secret checks passed. Review staged content manually; these checks cannot detect all private text.")
     return 0
 
 
