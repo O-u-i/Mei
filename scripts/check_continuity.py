@@ -59,6 +59,14 @@ class ContinuityError(ValueError):
     """A deterministic read failure at the continuity boundary."""
 
 
+class InvalidStableReferencesError(ContinuityError):
+    """A proposed write cannot resolve its local evidence safely."""
+
+
+class StaleReferencesError(InvalidStableReferencesError):
+    """A proposed write already points at missing local evidence."""
+
+
 class _UniqueLoader(yaml.SafeLoader):
     pass
 
@@ -70,7 +78,7 @@ def _construct_unique_mapping(loader: _UniqueLoader, node: yaml.nodes.MappingNod
         if not isinstance(key, str):
             raise ContinuityError("continuity index: mapping keys must be strings")
         if key in mapping:
-            raise ContinuityError(f"continuity index: duplicate key {key!r}")
+            raise ContinuityError("continuity index: duplicate key")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
 
@@ -82,7 +90,7 @@ def _duplicate_key(pairs: list[tuple[str, Any]]) -> dict:
     value: dict[str, Any] = {}
     for key, item in pairs:
         if key in value:
-            raise ContinuityError(f"JSON: duplicate key {key!r}")
+            raise ContinuityError("JSON: duplicate key")
         value[key] = item
     return value
 
@@ -102,8 +110,12 @@ def _read_json(path: Path, max_bytes: int) -> tuple[dict, bytes]:
     raw = _read_bounded(path, max_bytes, "record")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=_duplicate_key)
-    except (UnicodeDecodeError, json.JSONDecodeError, ContinuityError) as exc:
-        raise ContinuityError(f"{path}: invalid JSON: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ContinuityError(f"{path}: invalid JSON at line {exc.lineno}, column {exc.colno}") from None
+    except UnicodeDecodeError:
+        raise ContinuityError(f"{path}: invalid JSON encoding; expected UTF-8") from None
+    except ContinuityError as exc:
+        raise ContinuityError(f"{path}: invalid JSON: {exc}") from None
     if not isinstance(value, dict):
         raise ContinuityError(f"{path}: expected a JSON object")
     return value, raw
@@ -113,8 +125,14 @@ def _read_yaml(path: Path) -> tuple[dict, bytes]:
     raw = _read_bounded(path, MAX_INDEX_BYTES, "index")
     try:
         value = yaml.load(raw.decode("utf-8"), Loader=_UniqueLoader)
-    except (UnicodeDecodeError, yaml.YAMLError, ContinuityError) as exc:
-        raise ContinuityError(f"{path}: invalid YAML: {exc}") from exc
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        raise ContinuityError(f"{path}: invalid YAML{where}") from None
+    except UnicodeDecodeError:
+        raise ContinuityError(f"{path}: invalid YAML encoding; expected UTF-8") from None
+    except ContinuityError as exc:
+        raise ContinuityError(f"{path}: invalid YAML: {exc}") from None
     if not isinstance(value, dict):
         raise ContinuityError(f"{path}: expected a YAML object")
     return value, raw
@@ -132,8 +150,9 @@ def _validate(value: dict, schema_name: str, source: Path) -> None:
     )
     if errors:
         error = errors[0]
-        location = ".".join(map(str, error.path)) or "<root>"
-        raise ContinuityError(f"{source}: {schema_name} {location}: {error.message}")
+        # Instance keys/values can contain private text. Only name the schema rule.
+        rule = "/".join(map(str, error.absolute_schema_path))
+        raise ContinuityError(f"{source}: {schema_name} failed rule {rule}")
 
 
 def _assert_private(value: Any, source: Path, path: str = "<root>") -> None:
@@ -281,6 +300,33 @@ def _live_repository(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _attachment(mei_root: Path, repo_root: Path, *, repo_id: str | None = None) -> dict[str, Any] | None:
+    """Read explicit enrollment without inferring a writer from a host label."""
+    directory = mei_root / "local/attachments"
+    _assert_no_reparse(directory)
+    if not directory.is_dir():
+        return None
+    repo_id = repo_id if repo_id is not None else repo_id_for(repo_root)
+    path = _safe_relative_path(mei_root, f"local/attachments/{repo_id}.json", "attachment")
+    if not path.exists():
+        return None
+    value, _ = _read_json(path, 8192)
+    bound_root = value.get("repo_root")
+    if (value.get("repo_id") != repo_id or not isinstance(bound_root, str)
+            or not Path(bound_root).is_absolute() or Path(bound_root).resolve() != repo_root.resolve()):
+        raise ContinuityError("attachment repository mismatch")
+    writer = value.get("writer")
+    # Read older attachments without mutating evidence; new ones store no profile.
+    if (value.get("permission_profile") not in (None, "mei-context-" + repo_id[5:])
+            or not isinstance(value.get("context_id"), str)
+            or not CONTEXT_ID_PATTERN.fullmatch(value["context_id"])
+            or (writer is not None and (not isinstance(writer, dict) or set(writer) != {"host", "session_id"}
+                or writer["host"] not in ("gui1", "gui2") or not isinstance(writer["session_id"], str)
+                or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", writer["session_id"])))):
+        raise ContinuityError("invalid attachment scope")
+    return value
+
+
 def _stable_ref_status(repo_root: Path, refs: list[dict[str, str]]) -> tuple[list[dict[str, Any]], bool]:
     result: list[dict[str, Any]] = []
     stale = False
@@ -300,6 +346,15 @@ def _stable_ref_status(repo_root: Path, refs: list[dict[str, str]]) -> tuple[lis
         stale = stale or item["stale"]
         result.append(item)
     return result, stale
+
+
+def _require_current_stable_refs(repo_root: Path, refs: list[dict[str, str]]) -> None:
+    try:
+        _, stale = _stable_ref_status(repo_root, refs)
+    except ContinuityError:
+        raise InvalidStableReferencesError("proposed stable references are invalid or unavailable") from None
+    if stale:
+        raise StaleReferencesError("proposed stable references are stale; verify local files and branches before saving")
 
 
 def load_context(
@@ -484,6 +539,29 @@ def load_context(
     return result
 
 
+def saved_record_integrity(state: dict[str, Any]) -> bool:
+    checkpoint = state["checkpointer"]
+    return all(checkpoint[key] == state[key] for key in
+               ("project_sha256", "index_sha256", "index_lines", "index_bytes"))
+
+
+def compare_readback(state: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
+    """Compare the injected claim against an independent fresh read, not task progress."""
+    checkpoint = state["checkpointer"]
+    actual = {key: state[key] for key in ("repo_id", "context_id", "project_sha256", "index_sha256")}
+    actual["synced_generation"] = checkpoint["synced_generation"]
+    mismatches = [key for key, value in actual.items() if expected[key] != value]
+    integrity = saved_record_integrity(state)
+    generation_changed = ("generation" in expected and expected["generation"] != checkpoint["generation"])
+    return {
+        "status": "invalid_saved_record" if not integrity else "drift" if mismatches else "matches_expected",
+        "mismatches": mismatches,
+        "generation_changed": generation_changed,
+        "progress_coverage": "not_verified",
+        "saved_task_authorized": False,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", required=True, type=Path)
@@ -491,7 +569,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mei-root", type=Path, default=ROOT)
     parser.add_argument("--remote")
     parser.add_argument("--host")
+    parser.add_argument("--expect-repo-id")
+    parser.add_argument("--expect-project-sha256")
+    parser.add_argument("--expect-index-sha256")
+    parser.add_argument("--expect-synced-generation", type=int)
+    parser.add_argument("--expect-generation", type=int)
+    parser.add_argument("--selected-only", action="store_true", help="Omit the shared discovery index from this readback.")
     args = parser.parse_args(argv)
+    expected = None
+    supplied = (args.expect_repo_id, args.expect_project_sha256, args.expect_index_sha256,
+                args.expect_synced_generation, args.expect_generation)
+    if any(item is not None for item in supplied):
+        if (not REPO_ID_PATTERN.fullmatch(args.expect_repo_id or "")
+                or not SHA256_PATTERN.fullmatch(args.expect_project_sha256 or "")
+                or not SHA256_PATTERN.fullmatch(args.expect_index_sha256 or "")
+                or args.expect_synced_generation is None or args.expect_synced_generation < 0
+                or (args.expect_generation is not None and args.expect_generation < args.expect_synced_generation)):
+            parser.error("expected readback requires repo ID, both SHA-256 hashes and synced generation; "
+                         "optional generation cannot precede synced generation")
+        expected = dict(repo_id=args.expect_repo_id, context_id=args.context_id,
+                        project_sha256=args.expect_project_sha256, index_sha256=args.expect_index_sha256,
+                        synced_generation=args.expect_synced_generation)
+        if args.expect_generation is not None:
+            expected["generation"] = args.expect_generation
     try:
         result = load_context(args.repo_root, args.context_id, mei_root=args.mei_root, remote=args.remote, host=args.host)
         from continuity_adapters import handoff_status
@@ -499,8 +599,12 @@ def main(argv: list[str] | None = None) -> int:
     except (ContinuityError, OSError) as exc:
         print(f"continuity check failed: {exc}", file=sys.stderr)
         return 1
+    if expected is not None:
+        result["readback"] = compare_readback(result, expected)
+    if args.selected_only:
+        result.pop("index")
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-    return 0
+    return 2 if expected is not None and result["readback"]["status"] != "matches_expected" else 0
 
 
 if __name__ == "__main__":

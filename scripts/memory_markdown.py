@@ -10,6 +10,7 @@ import re
 import sys
 import uuid
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +27,34 @@ MAX_DIGEST_BYTES = 16_384
 MAX_NOTE_BYTES = 32_768
 MEMORY_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,79}$")
 LINK_PATTERN = re.compile(r"\[\[([^]|#]+)(?:#[^]|]+)?(?:\|[^]]+)?\]\]")
+INDEX_ROW_PATTERN = re.compile(r"^\s*-\s+(\[\[[^\]]+\]\])[ \t]*(.*)$")
+GENERATED_INDEX_COMMENT = "<!-- Generated bounded index; detail notes remain the source. -->"
 FORBIDDEN_PARTS = {"", ".", ".."}
 CATEGORIES = {"profile", "preferences", "domain", "procedural", "project", "feedback"}
 LOW_RISK_CATEGORIES = {"preferences", "project", "feedback"}
+_RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
 
 
 class MemoryError(ValueError):
     """A deterministic failure at the Markdown memory boundary."""
+
+
+def parse_note_datetime(value: str) -> datetime | None:
+    """Parse the note schema's timezone-bearing date-time, with no optional extras."""
+    if not _RFC3339.fullmatch(value):
+        return None
+    try:
+        return datetime.fromisoformat(value.upper())
+    except ValueError:
+        return None
+
+
+def _is_note_datetime(value: Any) -> bool:
+    # The schema handles type/nullability; jsonschema's stock date-time check is optional.
+    return not isinstance(value, str) or parse_note_datetime(value) is not None
 
 
 def resolve_memory_root(mei_root: str | Path = ROOT) -> Path:
@@ -48,6 +70,12 @@ def resolve_memory_root(mei_root: str | Path = ROOT) -> Path:
             paths = tomllib.loads(config_path.read_text(encoding="utf-8")).get("paths", {})
         except (OSError, ValueError) as exc:
             raise MemoryError("cannot read configured memory locator") from exc
+    return _configured_memory_root(mei, paths)
+
+
+def _configured_memory_root(mei: Path, paths: Any) -> Path:
+    if not isinstance(paths, dict) or not isinstance(paths.get("memory_root", ""), str):
+        raise MemoryError("invalid configured memory locator")
     root = Path(paths.get("memory_root", mei / "memory" / "markdown")).expanduser()
     if not root.is_absolute():
         raise MemoryError("configured memory_root must be absolute")
@@ -63,7 +91,9 @@ def _memory_root(root: str | Path) -> Path:
     return value.resolve()
 
 
-class _UniqueLoader(yaml.SafeLoader):
+# PyYAML wheels can use libyaml; keep the same safe constructors on pure-Python
+# installations as well. The explicit mapping constructor is registered below.
+class _UniqueLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     pass
 
 
@@ -74,7 +104,7 @@ def _construct_unique_mapping(loader: _UniqueLoader, node: yaml.nodes.MappingNod
         if not isinstance(key, str):
             raise MemoryError("frontmatter keys must be strings")
         if key in mapping:
-            raise MemoryError(f"frontmatter duplicate key: {key}")
+            raise MemoryError("frontmatter duplicate key")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
 
@@ -93,15 +123,20 @@ def _validate_frontmatter(value: dict[str, Any], source: Path, root: Path = ROOT
     schemas = [_schema(ROOT)]
     if root.resolve() != ROOT.resolve():
         schemas.append(_schema(root))  # Additional schemas may tighten, never replace, the runtime contract.
+    formats = FormatChecker()
+    formats.checks("date-time")(_is_note_datetime)
     errors = sorted(
         (error for schema in schemas for error in
-         Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(value)),
-        key=lambda item: list(item.path),
+         Draft202012Validator(schema, format_checker=formats).iter_errors(value)),
+        key=lambda item: str(item.path),
     )
     if errors:
         error = errors[0]
-        location = ".".join(map(str, error.path)) or "<root>"
-        raise MemoryError(f"{source}: {MEMORY_SCHEMA} {location}: {error.message}")
+        # A schema violation's message can contain the entire invalid value.
+        fields = set(error.absolute_schema_path)
+        location = ".".join(str(part) if isinstance(part, int) or part in fields else "<field>"
+                            for part in error.path) or "<root>"
+        raise MemoryError(f"{source}: {MEMORY_SCHEMA} {location}: {error.validator} constraint failed")
 
 
 def _assert_private(text: str, source: Path) -> None:
@@ -156,8 +191,12 @@ def _split_note(raw: str, source: Path) -> tuple[dict[str, Any], str]:
         raise MemoryError(f"{source}: frontmatter closing marker is missing")
     try:
         frontmatter = yaml.load(raw[4:marker], Loader=_UniqueLoader)
-    except (yaml.YAMLError, MemoryError) as exc:
-        raise MemoryError(f"{source}: invalid frontmatter: {exc}") from exc
+    except MemoryError as exc:
+        raise MemoryError(f"{source}: invalid frontmatter: {exc}") from None
+    except (yaml.YAMLError, ValueError, AttributeError, OverflowError, RecursionError) as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 2}, column {mark.column + 1}" if mark else ""
+        raise MemoryError(f"{source}: invalid frontmatter YAML{location}") from None
     if not isinstance(frontmatter, dict):
         raise MemoryError(f"{source}: frontmatter must be a YAML object")
     body = raw[marker + len("\n---\n") :]
@@ -167,6 +206,7 @@ def _split_note(raw: str, source: Path) -> tuple[dict[str, Any], str]:
 def parse_note(raw: str, source: Path, root: Path = ROOT) -> dict[str, Any]:
     if len(raw.encode("utf-8")) > MAX_NOTE_BYTES:
         raise MemoryError(f"{source}: note exceeds {MAX_NOTE_BYTES} byte hard cap")
+    _assert_private(raw, source)
     frontmatter, body = _split_note(raw, source)
     # Compatibility read: v0.1 notes are upgraded in memory with explicit, safe defaults.
     if frontmatter.get("schema_version") == "v0.1.0":
@@ -187,7 +227,6 @@ def parse_note(raw: str, source: Path, root: Path = ROOT) -> dict[str, Any]:
             "review_required": True,
         }
     _validate_frontmatter(frontmatter, source, root)
-    _assert_private(raw, source)
     note = dict(frontmatter)
     note["body"] = body
     return note
@@ -248,7 +287,7 @@ def _link_id(target: str, categories: dict[str, str] | None = None) -> str:
             or (len(parts) == 2 and parts[0] not in CATEGORIES)
             or (categories is not None and (memory_id not in categories
                 or (len(parts) == 2 and categories[memory_id] != parts[0])))):
-        raise MemoryError(f"unsafe or missing link target: {target}")
+        raise MemoryError("unsafe or missing link target")
     return memory_id
 
 
@@ -295,20 +334,30 @@ def list_notes(root: str | Path, *, schema_root: str | Path | None = None) -> li
     return notes
 
 
+def _check_note_relations(notes: list[dict[str, Any]]) -> None:
+    from relations import _check_notes
+
+    graph = _check_notes(notes)
+    if graph["status"] != "ok":
+        raise MemoryError(f"relation graph invalid: {graph['errors']}")
+
+
+def _active_notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [note for note in notes if note["status"] == "active" and not note.get("review_required", False)]
+
+
+def _index_cue(note: dict[str, Any]) -> str:
+    return " ".join(note.get("description", note["scope"]).split())
+
+
 def read_memory(root: str | Path, relevant_ids: set[str] | None = None, *, schema_root: str | Path | None = None) -> dict[str, Any]:
     index = read_index(root)
     memory_root = _memory_root(root)
     if relevant_ids is None:
         all_notes = list_notes(memory_root, schema_root=schema_root)
-        from relations import _check_notes
-        graph = _check_notes(all_notes)
-        if graph["status"] != "ok":
-            raise MemoryError(f"relation graph invalid: {graph['errors']}")
+        _check_note_relations(all_notes)
         # Notes awaiting provenance review are evidence, not default context.
-        notes = [
-            note for note in all_notes
-            if note["status"] == "active" and not note.get("review_required", False)
-        ]
+        notes = _active_notes(all_notes)
     else:
         notes = []
         for memory_id in sorted(relevant_ids):
@@ -324,35 +373,49 @@ def read_memory(root: str | Path, relevant_ids: set[str] | None = None, *, schem
     return {"index": index, "notes": notes}
 
 
+def _checked_index(root: str | Path, *, schema_root: str | Path | None = None) -> tuple[dict[str, Any], int, int]:
+    index = read_index(root)
+    all_notes = list_notes(root, schema_root=schema_root)
+    _check_note_relations(all_notes)
+    active = {note["memory_id"]: note for note in _active_notes(all_notes)}
+    missing = [memory_id for memory_id in index["ids"] if memory_id not in active]
+    if missing:
+        raise MemoryError(f"memory index points to missing notes: {', '.join(missing)}")
+    if set(active) - set(index["ids"]):
+        raise MemoryError("active notes are missing from the memory index")
+    categories = {memory_id: note["category"] for memory_id, note in active.items()}
+    for target in LINK_PATTERN.findall(index["text"]):
+        _link_id(target, categories)
+    text = index["text"].replace("\r\n", "\n").replace("\r", "\n")
+    if GENERATED_INDEX_COMMENT in text:
+        if text != _index_bytes(all_notes).decode("utf-8"):
+            raise MemoryError("generated memory index differs from current canonical descriptions or layout; review before rebuilding")
+    else:
+        # Old ID-only indexes and initialized empty vaults remain readable.
+        # A legacy row that does present a retrieval cue must still agree.
+        for line in text.splitlines():
+            row = INDEX_ROW_PATTERN.fullmatch(line)
+            if row and row[2].strip():
+                target = LINK_PATTERN.fullmatch(row[1])
+                if target and " ".join(row[2].split()) != _index_cue(active[_link_id(target[1], categories)]):
+                    raise MemoryError("memory index description differs from its canonical note")
+    targets = set()
+    for note in active.values():
+        body_links = set(LINK_PATTERN.findall(note["body"]))
+        relationships = set(note.get("relationships", []))
+        for target in body_links | relationships:
+            targets.add(_link_id(target, categories))
+    return index, len(active), len(targets)
+
+
 def doctor(root: str | Path, *, schema_root: str | Path | None = None) -> dict[str, Any]:
     try:
-        memory = read_memory(root, schema_root=schema_root)
-        note_ids = {note["memory_id"] for note in memory["notes"]}
-        missing = [memory_id for memory_id in memory["index"]["ids"] if memory_id not in note_ids]
-        if missing:
-            raise MemoryError(f"memory index points to missing notes: {', '.join(missing)}")
-        if note_ids - set(memory["index"]["ids"]):
-            raise MemoryError("active notes are missing from the memory index")
-        categories = {note["memory_id"]: note["category"] for note in memory["notes"]}
-        for target in LINK_PATTERN.findall(memory["index"]["text"]):
-            _link_id(target, categories)
-        targets = set()
-        for note in memory["notes"]:
-            if note.get("review_required"):
-                raise MemoryError("active note requires governed review")
-            body_links = set(LINK_PATTERN.findall(note["body"]))
-            relationships = set(note.get("relationships", []))
-            for target in body_links | relationships:
-                targets.add(_link_id(target, categories))
-        from relations import check
-        relations = check(root)
-        if relations["status"] != "ok":
-            raise MemoryError(f"relation graph invalid: {relations['errors']}")
+        index, count, linked_targets = _checked_index(root, schema_root=schema_root)
         return {
             "status": "ok",
-            "index": {key: value for key, value in memory["index"].items() if key != "text"},
-            "notes": len(memory["notes"]),
-            "linked_targets": len(targets),
+            "index": {key: value for key, value in index.items() if key != "text"},
+            "notes": count,
+            "linked_targets": linked_targets,
         }
     except (MemoryError, OSError, UnicodeError) as exc:
         return {"status": "invalid", "error": str(exc)}
@@ -386,14 +449,13 @@ def rebuild_index(root: str | Path) -> bytes:
 
 
 def _index_bytes(notes: list[dict[str, Any]]) -> bytes:
-    active = [item for item in notes if item["status"] == "active" and not item.get("review_required")]
-    lines = ["# Mei Memory", "", "<!-- Generated bounded index; detail notes remain the source. -->", ""]
+    active = _active_notes(notes)
+    lines = ["# Mei Memory", "", GENERATED_INDEX_COMMENT, ""]
     for category in sorted({item["category"] for item in active}):
         lines.extend([f"## {category}", ""])
         for item in sorted(active, key=lambda value: value["memory_id"]):
             if item["category"] == category:
-                description = item.get("description", item["scope"])
-                lines.append(f"- [[{category}/{item['memory_id']}|{item['memory_id']}]] {' '.join(description.split())}")
+                lines.append(f"- [[{category}/{item['memory_id']}|{item['memory_id']}]] {_index_cue(item)}")
         lines.append("")
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -475,12 +537,9 @@ def write_note(
 
 
 def memory_digest(root: str | Path, *, schema_root: str | Path | None = None) -> dict[str, Any]:
-    """Return the bounded index for host startup; never raises (fail-open)."""
+    """Return a bounded, validated catalog for explicit library inspection."""
     try:
-        report = doctor(root, schema_root=schema_root)
-        if report["status"] != "ok":
-            raise MemoryError(report["error"])
-        index = read_index(root)
+        index, _, _ = _checked_index(root, schema_root=schema_root)
     except (MemoryError, OSError, UnicodeError) as exc:
         return {"status": "unavailable", "error": str(exc)}
     text = index["text"]

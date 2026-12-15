@@ -2,6 +2,7 @@
 /*
 !/.gitignore
 !/README.md
+!/README.zh.md
 !/VERSION
 !/LICENSE
 !/THIRD_PARTY_NOTICES.md
@@ -55,7 +56,9 @@
 !/scripts/migrate_codex_memory.py
 !/scripts/migrate_memory.py
 !/scripts/review_proposals.py
+!/scripts/review_queue.py
 !/scripts/memory.py
+!/scripts/memory_recall.py
 !/scripts/relations.py
 !/scripts/light_architecture.mjs
 !/scripts/continuity_handoff.py
@@ -68,11 +71,12 @@
 !/policies/skill-policy.md
 !/policies/trajectory-policy.md
 
-# Reviewed, generic Archify diagrams used by the public README or retained as history.
+# Reviewed architecture diagrams used by the public README or retained as history.
 !/docs/
 /docs/**
 /docs/learning/
 !/docs/architecture/
+!/docs/architecture/mei-continuity-handoff.html
 !/docs/architecture/memory-read.architecture.json
 !/docs/architecture/memory-read.html
 !/docs/architecture/memory-read.svg
@@ -93,10 +97,12 @@
 !/tests/test_sync_continuity.py
 !/tests/test_complete_continuity.py
 !/tests/test_memory_markdown.py
+!/tests/test_memory_recall.py
 !/tests/test_obsidian.py
 !/tests/test_migrate_codex_memory.py
 !/tests/test_v2_memory.py
 !/tests/test_review_proposals.py
+!/tests/test_review_queue.py
 !/tests/test_continuity_handoff.py
 !/tests/test_mei.py
 !/tests/test_sync_skills.py
@@ -105,6 +111,7 @@
 /evals/**
 !/evals/cases/
 !/evals/cases/synthetic-task.json
+!/evals/cases/context-recall.json
 !/evals/cases/.gitkeep
 !/evals/datasets/
 !/evals/datasets/.gitkeep
@@ -114,18 +121,33 @@
 # Folder skeleton only for private records and review artifacts.
 !/memory/
 /memory/**
-!/memory/**/
-!/memory/**/.gitkeep
+!/memory/archive/
+!/memory/archive/.gitkeep
+!/memory/candidates/
+!/memory/candidates/.gitkeep
+!/memory/canonical/
+!/memory/canonical/domain/
+!/memory/canonical/domain/.gitkeep
+!/memory/canonical/preferences/
+!/memory/canonical/preferences/.gitkeep
+!/memory/canonical/procedural/
+!/memory/canonical/procedural/.gitkeep
+!/memory/canonical/profile/
+!/memory/canonical/profile/.gitkeep
+!/memory/episodic/
+!/memory/episodic/.gitkeep
 !/skills/
 /skills/**
 !/skills/**/
-!/skills/**/.gitkeep
+!/skills/archive/.gitkeep
+!/skills/candidates/.gitkeep
 # Reviewed reusable Mei product source; never allowlist the personal library.
 !/skills/manifest.json
 !/skills/mei-continuity/SKILL.md
 !/skills/mei-continuity/agents/openai.yaml
 !/skills/mei-continuity/references/cases.md
 !/skills/mei-continuity/references/handoff.md
+!/skills/mei-continuity/references/inspection.md
 !/skills/mei-continuity/scripts/entry.py
 !/skills/mei-curator/SKILL.md
 !/skills/mei-curator/agents/openai.yaml
@@ -148,8 +170,16 @@
 !/skills/mei-skill-router/SKILL.md
 !/trajectories/
 /trajectories/**
-!/trajectories/**/
-!/trajectories/**/.gitkeep
+!/trajectories/archive/
+!/trajectories/archive/.gitkeep
+!/trajectories/inbox/
+!/trajectories/inbox/.gitkeep
+!/trajectories/normalized/
+!/trajectories/normalized/.gitkeep
+!/trajectories/processed/
+!/trajectories/processed/.gitkeep
+!/trajectories/rejected/
+!/trajectories/rejected/.gitkeep
 !/logs/
 /logs/**
 !/logs/.gitkeep

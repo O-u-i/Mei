@@ -40,12 +40,17 @@ def main() -> int:
     root = configured_root()
     args = sys.argv[1:] or ["status"]
     operation = args[0]
-    if operation == "read":
-        script, forwarded = "memory_markdown.py", ["read", *args[1:]]
-        if "--root" not in forwarded:
-            with (root / "local" / "paths.toml").open("rb") as stream:
-                memory_root = tomllib.load(stream)["paths"]["memory_root"]
-            forwarded += ["--root", memory_root]
+    if operation in {"read", "search", "doctor"}:
+        options = args[1:]
+        if any(option.split("=", 1)[0] == "--mei-root" for option in options):
+            raise SystemExit("the installed entrypoint already selects the Mei checkout")
+        library = "--library" in options
+        if library and any(option.split("=", 1)[0] in {"--scoped", "--repo-root"} for option in options):
+            raise SystemExit("--library cannot be combined with a project scope")
+        options = [option for option in options if option != "--library"]
+        script, forwarded = "memory.py", [operation, *options, "--mei-root", str(root)]
+        if operation != "doctor" and not library:
+            forwarded.append("--scoped")
     elif operation in {"draft", "preview", "status", "apply", "reject"}:
         script, forwarded = "review_proposals.py", args
         if "--mei-root" not in forwarded:

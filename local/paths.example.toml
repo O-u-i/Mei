@@ -22,3 +22,14 @@ memory_injection = true
 [continuity.selected_contexts]
 # Explicitly bind a verified repository ID when several active contexts exist.
 # repo-<32-hex-digits> = "<selected-context-id>"
+
+[memory.retrieval]
+# Review complete note content before allowing cross-project use.
+# Only preferences/ and procedural/ locators may be explicitly shared.
+shared = []
+
+[memory.retrieval.projects]
+# Use exact canonical category/ID.md locators. The ID identifies the actual Git
+# worktree, not a repo label or arbitrary query-supplied project. An empty list
+# opts this worktree into explicitly shared notes only; no entry means no recall.
+# "repo-<32-hex-digits>" = ["project/example-note.md"]

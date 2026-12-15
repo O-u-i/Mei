@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mei Continuity | Task handoff</title>
+  <style>
+    :root { color: #2d3142; background: #f5f5f5; font-family: 'Geist','Segoe UI',Arial,sans-serif; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; padding: 32px 24px; }
+    main { max-width: 1282px; min-width: 0; margin: 0 auto; }
+    h1 { margin: 8px 0 20px; font: 400 clamp(28px, 3.1vw, 42px)/1.18 'Instrument Serif',Georgia,serif; }
+    h2 { margin: 0 0 8px; font: 400 clamp(24px, 2.5vw, 34px)/1.2 'Instrument Serif',Georgia,serif; }
+    h3 { margin: 0 0 8px; font-size: 16px; }
+    a { color: #344f76; text-underline-offset: .16em; }
+    .eyebrow { margin: 0; color: #4f5d75; font: 500 13px 'Geist Mono',Consolas,monospace; letter-spacing: .14em; }
+    figure { margin: 0; }
+    figcaption { margin-top: 10px; color: #4f5d75; line-height: 1.5; }
+    .diagram-container { width: 100%; overflow-x: auto; border: 1px solid rgba(45,49,66,.12); }
+    .diagram-container:focus-visible { outline: 2px solid #344f76; outline-offset: 3px; }
+    .scroll-note { display: none; }
+    svg { display: block; width: 100%; min-width: 1280px; }
+    svg text { fill: #2d3142; }
+    .mono { font-family: 'Geist Mono',Consolas,monospace; font-size: 13px; font-weight: 500; }
+    .level { font-weight: 600; font-size: 15px; }
+    .name { font-weight: 600; font-size: 21px; }
+    .body { font-size: 15px; }
+    .label { font-size: 14px; font-weight: 500; }
+    .muted { fill: #4f5d75; }
+    .soft { fill: #5a6580; }
+    .accent { fill: #bf4520; }
+    .runtime { margin-top: 40px; }
+    .runtime p { max-width: 74ch; margin: 0; line-height: 1.6; }
+    .routes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin: 20px 0; border: solid 1px #bfc0c0; background: #bfc0c0; }
+    .route { background: #f5f5f5; padding: 20px; }
+    code { font-family: 'Geist Mono',Consolas,monospace; overflow-wrap: anywhere; }
+    .readme-links { margin: 28px 0 0; padding-top: 12px; border-top: 1px solid #bfc0c0; }
+    @media (max-width: 1329px) { .scroll-note { display: inline; } }
+    @media (max-width: 680px) {
+      body { padding: 24px 16px; }
+      .runtime { margin-top: 32px; }
+      .routes { grid-template-columns: minmax(0, 1fr); }
+      .route { padding: 16px; }
+    }
+    @media print {
+      body { padding: 0; }
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+      .scroll-note { display: none; }
+      .route { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">MEI v2.1.0 / CONTINUITY</p>
+    <h1>How a task handoff works</h1>
+    <figure>
+    <div class="diagram-container" role="region" tabindex="0" aria-label="Handoff diagram">
+      <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mei-continuity-handoff-title mei-continuity-handoff-desc">
+        <title id="mei-continuity-handoff-title">Mei Continuity: save, signal, and read back</title>
+        <desc id="mei-continuity-handoff-desc">The selected writer saves evidence-backed task state. The receiving session uses the startup cue to read back the saved version and inspect current artifacts. Record integrity, progress coverage, and write eligibility are separate checks. The checkpoint grants no authority to act.</desc>
+        <defs>
+          <marker id="mei-continuity-handoff-arrow" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" fill="#4f5d75"/></marker>
+          <marker id="mei-continuity-handoff-accent-arrow" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 Z" fill="#bf4520"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+        <rect x="0" y="264" width="1280" height="228" fill="#ececec"/>
+        <g stroke="#bfc0c0" stroke-width="1" fill="none">
+          <path d="M32 96 H1248 M32 264 H1248 M32 492 H1248 M32 656 H1248"/>
+        </g>
+        <text x="36" y="48" class="level">Pass verifiable task state, not the chat.</text>
+        <text x="36" y="74" class="body muted">Example: the local report is verified; the external outcome is unknown.</text>
+        <text x="36" y="142" class="mono muted">01 / SOURCE</text>
+        <text x="36" y="169" class="level">Source session</text>
+        <text x="36" y="317" class="mono muted">02 / STORE</text>
+        <text x="36" y="344" class="level">Local Mei</text>
+        <text x="36" y="544" class="mono muted">03 / RECEIVE</text>
+        <text x="36" y="571" class="level">Receiving session</text>
+
+        <g fill="none" stroke="#4f5d75" stroke-width="1.65" marker-end="url(#mei-continuity-handoff-arrow)">
+          <path d="M412 190 H456"/>
+          <path d="M920 366 H956"/>
+          <path d="M920 424 H928 Q936 424 936 432 V570 Q936 578 944 578 H956"/>
+          <path d="M1092 448 V512" stroke-dasharray="5,4"/>
+        </g>
+        <path d="M692 190 H768 Q776 190 776 198 V304" fill="none" stroke="#bf4520" stroke-width="1.9" marker-end="url(#mei-continuity-handoff-accent-arrow)"/>
+        <rect x="788" y="232" width="136" height="24" fill="#f5f5f5"/>
+        <text x="856" y="249" class="label accent" text-anchor="middle">Reviewed task state</text>
+
+        <g>
+          <rect x="176" y="128" width="236" height="124" rx="6" fill="#f5f5f5" stroke="#bfc0c0"/>
+          <text x="196" y="160" class="name">Project evidence</text>
+          <text x="196" y="194" class="body muted">Report built; tests passed.</text>
+          <text x="196" y="219" class="body muted">External outcome unconfirmed.</text>
+        </g>
+        <g>
+          <rect x="456" y="128" width="236" height="124" rx="6" fill="#f5f5f5" stroke="#4f5d75"/>
+          <text x="476" y="160" class="name">Writer checkpoint</text>
+          <text x="476" y="194" class="body muted">Check facts and unknowns.</text>
+          <text x="476" y="219" class="mono soft">save → independent check</text>
+        </g>
+        <g>
+          <rect x="608" y="304" width="312" height="176" rx="6" fill="#f5f5f5" stroke="#bf4520" stroke-width="1.6"/>
+          <text x="628" y="333" class="name">Continuity checkpoint</text>
+          <text x="628" y="359" class="mono muted">project.json + checkpointer.json</text>
+          <text x="628" y="388" class="body">Verified: tests and local report</text>
+          <text x="628" y="412" class="body">Evidence: <tspan class="mono">evidence/report.md</tspan></text>
+          <text x="628" y="436" class="body">Unknown: external outcome</text>
+          <text x="628" y="460" class="body">Next: check the receipt before retrying</text>
+        </g>
+        <g>
+          <rect x="956" y="304" width="272" height="144" rx="6" fill="#f5f5f5" stroke="#bfc0c0"/>
+          <text x="976" y="336" class="name">Startup cue</text>
+          <text x="976" y="365" class="mono muted">SessionStart → continuity_check</text>
+          <text x="976" y="397" class="body">Repo/context · hashes · generations</text>
+          <text x="976" y="422" class="body muted">No task body injected</text>
+        </g>
+        <g>
+          <rect x="956" y="512" width="272" height="128" rx="6" fill="#f5f5f5" stroke="#4f5d75"/>
+          <text x="976" y="544" class="name">Read back and verify</text>
+          <text x="976" y="572" class="mono muted">check --selected-only</text>
+          <text x="976" y="601" class="body">Check the saved version and artifacts.</text>
+          <text x="976" y="624" class="body">Act only on current authorization.</text>
+        </g>
+
+        <text x="176" y="549" class="level">Three separate checks</text>
+        <text x="176" y="578" class="body muted">Is the record intact? Is progress verified? Can this session write?</text>
+        <text x="176" y="606" class="body muted">Matching hashes answer only the first question.</text>
+        <g fill="none" stroke="#4f5d75" stroke-width="1.65">
+          <path d="M36 688 H76" marker-end="url(#mei-continuity-handoff-arrow)"/>
+          <path d="M232 688 H272" stroke-dasharray="5,4" marker-end="url(#mei-continuity-handoff-arrow)"/>
+        </g>
+        <text x="88" y="693" class="label muted">Task state</text>
+        <text x="284" y="693" class="label muted">Readback cue</text>
+        <text x="1244" y="693" class="mono muted" text-anchor="end">SAVE → CUE → READ BACK</text>
+      </svg>
+    </div>
+    <figcaption>Example: if the local report is verified but an external outcome is unknown, check the external result before retrying. <span class="scroll-note">Scroll the diagram horizontally, or read the steps below.</span></figcaption>
+    </figure>
+    <section class="runtime" aria-labelledby="runtime-title">
+      <h2 id="runtime-title">What runs, and when</h2>
+      <p>Continuity is current-task state. It is separate from the model's compacted conversation and from reusable knowledge in the vault.</p>
+      <div class="routes">
+        <div class="route">
+          <h3>1. Checkpoint at a milestone</h3>
+          <p>The enrolled writer takes a fresh snapshot, saves the reviewed task state through <code>mei-continuity</code>, then checks what landed. Record what changed, what is unknown, and the next safe check. Generations and hashes identify the saved version, not unsaved progress.</p>
+        </div>
+        <div class="route">
+          <h3>2. Signal, then read independently</h3>
+          <p><code>SessionStart</code> can supply a small cue at startup or after compaction. No chat, task body or vault index is injected. The recipient uses <code>check --selected-only</code> with the expected hashes and generations and inspects current evidence. Observer access does not make that session the writer.</p>
+        </div>
+        <div class="route">
+          <h3>3. Recall only what this project needs</h3>
+          <p><code>mei-memory</code> shortlists configured notes for the current Git project. Read one selected result against its hash. An unconfigured project or an empty shortlist does not search the personal vault instead.</p>
+        </div>
+        <div class="route">
+          <h3>4. Keep review and promotion separate</h3>
+          <p><code>mei-curator worklist</code> shows review signals from explicitly named, scoped sources. An approved change still goes through a separate proposal. The Obsidian status card is read-only stdout; it distinguishes record integrity, progress coverage and write eligibility.</p>
+        </div>
+      </div>
+      <p>A cue is not a save or approval. An interrupted or automatic compact can leave work absent from the checkpoint. Look at current project evidence before continuing and ask for separate authorization when the next action requires it.</p>
+    </section>
+    <nav class="readme-links" aria-label="Mei documentation">
+      <a href="../../README.md">English README</a> · <a href="../../README.zh.md" lang="zh-CN">简体中文说明</a>
+    </nav>
+  </main>
+</body>
+</html>

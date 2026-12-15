@@ -17,10 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from _common import ROOT
-from check_continuity import (ContinuityError, MAX_INDEX_LINES, MAX_PROJECT_BYTES, _assert_no_reparse, _assert_private,
-                              _check_context_id, _read_json, _read_yaml, _safe_relative_path, _validate, load_context, repo_id_for)
+from check_continuity import (ContinuityError, InvalidStableReferencesError, StaleReferencesError,
+                              MAX_INDEX_LINES, MAX_PROJECT_BYTES, _assert_no_reparse, _assert_private,
+                              _attachment,
+                              _check_context_id, _read_json, _read_yaml, _safe_relative_path, _validate, load_context,
+                              repo_id_for, saved_record_integrity)
 from checkpoint_continuity import _context_lock, _replace_record, _record_bytes
-from continuity_adapters import _attachment, handoff_status, select_context
+from continuity_adapters import handoff_status, select_context
 from create_continuity import create_context
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "Stop")
@@ -161,7 +164,7 @@ def attach(root, repo, *, context_id="project", goal=None, host=None, session_id
     repo_id = repo_id_for(repo)
     path = root / f"local/attachments/{repo_id}.json"
     old = _bytes(path)
-    previous = _attachment(root, repo)
+    previous = _attachment(root, repo, repo_id=repo_id)
     # Enrollment may choose a new deterministic ID, never guess an existing one.
     if previous and previous["context_id"] != context_id:
         raise ContinuityError("already attached to another context; select it explicitly")
@@ -231,29 +234,99 @@ def attach(root, repo, *, context_id="project", goal=None, host=None, session_id
     return result
 
 
+def continuity_readiness(state, handoff):
+    """Project one checked snapshot; eligibility and integrity never attest coverage."""
+    checkpoint = state["checkpointer"]
+    matches = saved_record_integrity(state)
+    return {
+        "record_integrity": "matches_saved_record" if matches else "mismatch",
+        "progress_coverage": "not_verified",
+        "write_eligibility": ("eligible_requires_authorization"
+                              if matches and handoff["can_save"] else "not_eligible"),
+        "required_action": handoff["required_action"],
+        "recovery_action": handoff.get("recovery_action"),
+        "state": state["status"],
+        "generation": checkpoint["generation"],
+        "synced_generation": checkpoint["synced_generation"],
+        "saved_project_updated_at": state["project"]["updated_at"],
+    }
+
+
+def _status_receipt(root, repo_id, host, event, current_session_sha):
+    try:
+        path = _safe_relative_path(root, f"local/hook-events/{repo_id}/{host}/{event}.json", "hook receipt")
+        if not path.is_file():
+            return {"status": "unobserved", "cause": "unknown"}
+        result = _read_json(path, 8192)[0]
+        if (result.get("event"), result.get("host"), result.get("repo_id")) != (event, host, repo_id):
+            return {"status": "unavailable", "cause": "receipt_identity_mismatch"}
+    except (ContinuityError, OSError, ValueError):
+        return {"status": "unavailable", "cause": "receipt_read_failed"}
+    receipt_session = result.get("session_sha256")
+    result["same_current_session"] = (receipt_session == current_session_sha
+                                      if receipt_session and current_session_sha else None)
+    return result
+
+
 def status(root, repo):
     _config(root)
     repo = _repository(repo)
     selected = select_context(repo, mei_root=root)
     attached = _attachment(root, repo)
     repo_id = repo_id_for(repo)
-    events = {}
-    for host in ("gui1", "gui2"):
-        events[host] = {}
-        for event in EVENTS:
-            path = root / f"local/hook-events/{repo_id}/{host}/{event}.json"
-            events[host][event] = _read_json(path, 8192)[0] if path.is_file() else {"status": "unobserved", "cause": "unknown"}
+    session = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
+    current_session_sha = hashlib.sha256(session.encode()).hexdigest() if session else None
+    events = {
+        host: {event: _status_receipt(root, repo_id, host, event, current_session_sha) for event in EVENTS}
+        for host in ("gui1", "gui2")
+    }
     result = {"status": "attached" if attached else "not_attached", "context": selected,
               "writer": attached.get("writer") if attached else None, "events": events,
               "permission_report": {"value": os.environ.get("CODEX_PERMISSION_PROFILE", "unreported"),
                                     "source": "process_environment", "verified": False},
               "live_compact_verified": False}
-    if selected.get("status") == "selected":
+    if selected.get("status") in {"selected", "context_completed"}:
         state = load_context(repo, selected["context_id"], mei_root=root)
         result["context"].update(state=state["status"], generation=state["checkpointer"]["generation"],
                                  project_sha256=state["project_sha256"])
         result["handoff"] = handoff_status(repo, state, mei_root=root)
+        result["readiness"] = continuity_readiness(state, result["handoff"])
+    else:
+        result["readiness"] = {
+            "record_integrity": "not_checked", "progress_coverage": "not_verified",
+            "write_eligibility": "not_eligible",
+            "required_action": selected.get("required_action", "select_explicit_context"),
+            "state": selected["status"],
+        }
     return result
+
+
+def explain_status(result):
+    readiness = result["readiness"]
+    context = result["context"]
+    lines = [
+        f"Mei continuity: {readiness['state']} ({context.get('context_id', 'no selected context')})",
+        f"  Saved record integrity: {readiness['record_integrity']}",
+        f"  Latest progress coverage: {readiness['progress_coverage']}",
+        f"  Write eligibility: {readiness['write_eligibility']}",
+        f"  Required action: {readiness['required_action']}",
+    ]
+    if readiness.get("recovery_action"):
+        lines.append(f"  Recovery prerequisite: {readiness['recovery_action']}")
+    if "generation" in readiness:
+        lines.append(f"  Generation / synced: {readiness['generation']} / {readiness['synced_generation']}")
+        lines.append(f"  Last saved project payload update: {readiness['saved_project_updated_at']}")
+    lines.append("Latest adapter receipts by host/event (not native trust or recovery evidence):")
+    for host, events in result["events"].items():
+        for event, item in events.items():
+            reason = item.get("reason") or item.get("outcome") or item.get("status") or "unknown"
+            if not isinstance(reason, str) or not re.fullmatch(r"[a-zA-Z0-9_:-]{1,90}", reason):
+                reason = "unavailable"
+            match = item.get("same_current_session")
+            match_text = ("current session" if match is True else
+                          "another session" if match is False else "session unverified")
+            lines.append(f"  {host} {event}: {reason} ({match_text})")
+    return "\n".join(lines)
 
 
 def save_enrolled(root, repo, context_id, snapshot, project, *, writer_session_id, reconcile=False):
@@ -278,21 +351,23 @@ def save_enrolled(root, repo, context_id, snapshot, project, *, writer_session_i
         snapshot_value = _read_json(snapshot.resolve(), 1_048_576)[0]
         project_value = _read_json(project.resolve(), MAX_PROJECT_BYTES)[0]
         from sync_continuity import _snapshot_base
-        from check_continuity import _stable_ref_status
         _snapshot_base(snapshot_value)
         _record_bytes(project_value, "continuity-project.schema.json", project, MAX_PROJECT_BYTES)
-        _stable_ref_status(repo, project_value["stable_refs"])
     except (ContinuityError, OSError, ValueError):
         raise ContinuityError("save input unavailable or invalid; no save was attempted") from None
     from continuity_handoff import save_handoff
     try:
         result = save_handoff(repo, context_id, snapshot_value, project_value,
                               writer_session_id=writer_session_id, mei_root=root, reconcile=reconcile)
+    except StaleReferencesError as exc:
+        raise ContinuityError("proposed stable references are stale; no save was published") from exc
+    except InvalidStableReferencesError:
+        raise ContinuityError("save input unavailable or invalid; no save was published") from None
     except (ContinuityError, OSError, ValueError):
         raise ContinuityError("selected writer rejected or could not save; reread before retry") from None
     if result.get("status") not in {"handoff_saved", "handoff_noop"}:
         reason = result.get("status")
-        if reason not in {"handoff_conflict", "handoff_needs_reconcile", "handoff_lock_timeout"}:
+        if reason not in {"handoff_conflict", "handoff_needs_reconcile", "handoff_lock_timeout", "handoff_stale"}:
             reason = "handoff_failed"
         raise ContinuityError(f"selected writer did not save: {reason}; reread before retry")
     return result
@@ -314,7 +389,10 @@ def main(argv=None):
     parser.add_argument("--project", type=Path)
     parser.add_argument("--writer-session-id")
     parser.add_argument("--reconcile", action="store_true")
+    parser.add_argument("--explain", action="store_true", help="Render read-only status for a human.")
     args = parser.parse_args(argv)
+    if args.explain and args.operation != "status":
+        parser.error("--explain is supported only for status")
     try:
         root = args.mei_root.resolve()
         if args.operation == "setup":
@@ -336,7 +414,7 @@ def main(argv=None):
     except (ContinuityError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)}, ensure_ascii=False))
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(explain_status(result) if args.explain else json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -9,6 +9,7 @@ import json
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -25,6 +26,35 @@ def sync_fixture_root():
 
 
 class SyncTests(unittest.TestCase):
+    def test_missing_proposed_ref_does_not_publish_a_broken_save(self):
+        from check_continuity import ContinuityError
+        from sync_continuity import sync_context
+
+        with sync_fixture_root() as root:
+            fixture = ContinuityFixture(root)
+            snapshot = load_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
+            paths = [fixture.context_dir / name for name in ("project.json", "checkpointer.json")]
+            before = [path.read_bytes() for path in paths]
+            reviewed = dict(snapshot["project"], stable_refs=[{"kind": "file", "value": "moved.md"}])
+            with self.assertRaisesRegex(ContinuityError, "stable references are stale"):
+                sync_context(fixture.repo, fixture.context_id, snapshot, reviewed,
+                             writer_session_id="sync-one", mei_root=fixture.mei)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_lifecycle_lock_timeout_only_gates_manual_compact(self):
+        from sync_continuity import _LockTimeout, handle_lifecycle_event
+
+        with sync_fixture_root() as root:
+            fixture = ContinuityFixture(root)
+            before = load_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
+            with patch("sync_continuity._context_lock", side_effect=_LockTimeout("synthetic contention")):
+                for event in ("user_prompt_submit", "precompact_manual", "precompact_auto", "precompact_unknown"):
+                    with self.subTest(event=event):
+                        result = handle_lifecycle_event(fixture.repo, fixture.context_id, event, mei_root=fixture.mei)
+                        self.assertEqual(result, {"event": event, "allow": event != "precompact_manual",
+                                                  "recorded": False, "reason": "lock_timeout"})
+            self.assertEqual(load_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
+
     def test_reviewed_payload_is_saved_clean_with_a_change_report(self):
         from sync_continuity import sync_context
 

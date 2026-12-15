@@ -6,6 +6,8 @@ import subprocess
 import sys
 import unittest
 import uuid
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -225,10 +227,57 @@ class SkillSyncTests(unittest.TestCase):
             ignored = subprocess.run(["git", "check-ignore", "--no-index", "--quiet", name], cwd=ROOT)
             self.assertEqual(ignored.returncode, 1, name)
         for name in ("skills/mei-continuity/private-note.md", "skills/candidates/note.md",
-                     "registry/skills.yaml", "local/paths.toml", "local/skill-sync.json"):
+                     "registry/skills.yaml", "local/paths.toml", "local/skill-sync.json",
+                     "memory/episodic/private-project/.gitkeep", "skills/private-tool/.gitkeep",
+                     "trajectories/private-incident/.gitkeep"):
             self.assertFalse(public_path(name), name)
             ignored = subprocess.run(["git", "check-ignore", "--no-index", "--quiet", name], cwd=ROOT)
             self.assertEqual(ignored.returncode, 0, name)
+
+    def test_public_check_reads_staged_placeholder_not_just_worktree(self):
+        import check_public_git
+
+        def git(*args, input=None):
+            return subprocess.run(["git", *args], cwd=self.root, input=input,
+                                  capture_output=True, check=True).stdout
+
+        def run_check():
+            with patch.object(check_public_git, "ROOT", self.root), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors:
+                result = check_public_git.main()
+            return result, errors.getvalue()
+
+        git("init", "--quiet")
+        (self.root / ".gitignore").write_text("/local/\n", encoding="utf-8")
+        name = "memory/episodic/.gitkeep"
+        path = self.root / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"synthetic-staged-content\n")
+        git("add", "--", name)
+        path.write_bytes(b"")
+        status, error = run_check()
+        self.assertEqual(status, 1, error)
+        self.assertIn(name, error)
+        self.assertNotIn("synthetic-staged-content", error)
+
+        git("add", "--", name)
+        self.assertEqual(run_check(), (0, ""))
+        private_name = "memory/episodic/private-project/.gitkeep"
+        private = self.root / private_name
+        private.parent.mkdir()
+        private.touch()
+        git("add", "--", private_name)
+        status, error = run_check()
+        self.assertEqual(status, 1)
+        self.assertIn("Paths outside public scaffold", error)
+        git("reset", "--", private_name)
+        private.unlink()  # Remove this one explicitly named synthetic file only.
+        link_blob = git("hash-object", "-w", "--stdin", input=b"synthetic-target").decode().strip()
+        git("update-index", "--add", "--cacheinfo", f"120000,{link_blob},README.md")
+        status, error = run_check()
+        self.assertEqual(status, 1)
+        self.assertIn("README.md", error)
+        self.assertNotIn("synthetic-target", error)
 
     def test_repository_validation_rejects_enrolled_copy_drift(self):
         from memory_markdown import initialize_memory

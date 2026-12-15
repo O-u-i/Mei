@@ -30,6 +30,9 @@ def main() -> int:
     if operation in {"draft", "preview", "status", "apply", "reject"}:
         script = "review_proposals.py"
         forwarded = args + ([] if "--mei-root" in args else ["--mei-root", str(root)])
+    elif operation == "continuity-status":
+        script = "sync_obsidian.py"
+        forwarded = [*args, "--mei-root", str(root)]
     elif operation in {"sync", "check-vault"}:
         script = "check_obsidian.py" if operation == "check-vault" else "sync_obsidian.py"
         forwarded = args[1:] if operation == "check-vault" else args
@@ -41,7 +44,7 @@ def main() -> int:
             forwarded += ["--memory-root", memory_root]
     else:
         raise SystemExit(f"unsupported Obsidian operation: {operation}")
-    return subprocess.run([sys.executable, "-B", str(root / "scripts" / script), *forwarded], check=False).returncode
+    return subprocess.run([sys.executable, "-X", "utf8", "-B", str(root / "scripts" / script), *forwarded], check=False).returncode
 
 
 if __name__ == "__main__":

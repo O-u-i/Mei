@@ -30,12 +30,15 @@ def main() -> int:
     if operation in {"status", "preview", "apply", "reject"}:
         script = "review_proposals.py"
         forwarded = args + ([] if "--mei-root" in args else ["--mei-root", str(root)])
+    elif operation == "worklist":
+        script = "review_queue.py"
+        forwarded = [*args[1:], "--mei-root", str(root)]
     elif operation == "curator-handoff":
         script = "complete_continuity.py"
         forwarded = ["curator", *args[1:], "--mei-root", str(root)]
     else:
         raise SystemExit(f"unsupported Curator operation: {operation}")
-    return subprocess.run([sys.executable, "-B", str(root / "scripts" / script), *forwarded], check=False).returncode
+    return subprocess.run([sys.executable, "-X", "utf8", "-B", str(root / "scripts" / script), *forwarded], check=False).returncode
 
 
 if __name__ == "__main__":

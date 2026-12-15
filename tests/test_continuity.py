@@ -456,6 +456,26 @@ class ContinuityTests(unittest.TestCase):
             with self.assertRaisesRegex(ContinuityError, "YAML"):
                 load_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
 
+    def test_invalid_records_do_not_echo_private_keys_or_values(self):
+        with fixture_root() as temp:
+            fixture = ContinuityFixture(temp)
+            index = fixture.mei / "registry/continuity.yaml"
+            project = fixture.context_dir / "project.json"
+            for path, raw, detail in (
+                (project, json.dumps(dict(fixture.project, status="PRIVATE-SYNTHETIC")), r"schema.*status"),
+                (project, '{"PRIVATE-SYNTHETIC": 1, "PRIVATE-SYNTHETIC": 2}', "duplicate key"),
+                (index, "entries: [demo, @PRIVATE-SYNTHETIC]\n", r"invalid YAML.*line 1"),
+            ):
+                with self.subTest(detail=detail):
+                    before = path.read_bytes()
+                    try:
+                        path.write_text(raw, encoding="utf-8")
+                        with self.assertRaisesRegex(ContinuityError, detail) as failure:
+                            load_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
+                        self.assertNotIn("PRIVATE-SYNTHETIC", str(failure.exception))
+                    finally:
+                        path.write_bytes(before)
+
     def test_possible_secret_is_rejected_before_hash_reconciliation(self):
         with fixture_root() as temp:
             fixture = ContinuityFixture(temp)

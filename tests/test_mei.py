@@ -121,6 +121,41 @@ class EnrollmentTests(unittest.TestCase):
                 self.assertFalse(hint["can_save"])
                 self.assertEqual(hint["required_action"], "explicit_recovery_required")
 
+    def test_status_separates_readiness_from_latest_hook_and_does_not_read_bodies(self):
+        import io
+        from contextlib import redirect_stdout
+        from scripts.mei import main
+
+        with fixture_root() as directory:
+            fixture, homes = self.fixture(directory)
+            setup(fixture.mei, ["gui1", "gui2"], apply=True)
+            attach(fixture.mei, fixture.repo, context_id="shared", host="gui2", role="writer",
+                   session_id="source-writer", apply=True)
+            receipt = fixture.mei / f"local/hook-events/{fixture.repo_id}/gui2/UserPromptSubmit.json"
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text(json.dumps({
+                "event": "UserPromptSubmit", "host": "gui2", "repo_id": fixture.repo_id,
+                "reason": "observer", "outcome": "skipped", "recorded": False,
+                "session_sha256": hashlib.sha256(b"observer").hexdigest(),
+            }), encoding="utf-8")
+            before = receipt.read_bytes()
+            with patch.dict(os.environ, CODEX_HOME=str(homes[1]), CODEX_THREAD_ID="observer"):
+                result = status(fixture.mei, fixture.repo)
+                self.assertTrue(result["events"]["gui2"]["UserPromptSubmit"]["same_current_session"])
+                self.assertEqual(result["readiness"]["record_integrity"], "matches_saved_record")
+                self.assertEqual(result["readiness"]["progress_coverage"], "not_verified")
+                self.assertEqual(result["readiness"]["write_eligibility"], "not_eligible")
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(main(["status", "--mei-root", str(fixture.mei),
+                                           "--repo-root", str(fixture.repo), "--explain"]), 0)
+                surface = stdout.getvalue()
+                self.assertIn("gui2 UserPromptSubmit: observer (current session)", surface)
+                self.assertIn("unobserved", surface)
+                self.assertNotIn("source-writer", surface)
+                self.assertNotIn(fixture.project["goal"], surface)
+            self.assertEqual(receipt.read_bytes(), before)
+
     def test_recovery_hint_distinguishes_owner_without_granting_save(self):
         from continuity_adapters import handoff_status
 
@@ -351,31 +386,118 @@ class EnrollmentTests(unittest.TestCase):
             clean = load_context(fixture.repo, "shared", mei_root=fixture.mei)
             self.assertEqual(clean["status"], "clean")
             handle_lifecycle_event(fixture.repo, "shared", "precompact_auto", mei_root=fixture.mei, writer_session_id="gui1-session-a")
-            envelope = {"hook_event_name": "PostCompact", "cwd": str(fixture.repo), "session_id": "session-a", "trigger": "auto"}
-            command = [sys.executable, "-X", "utf8", "-B", str(ROOT / "scripts/continuity_adapters.py"),
-                       "--mei-root", str(fixture.mei), "--host", "gui1"]
-            child = subprocess.run(command, input=json.dumps(envelope), capture_output=True, encoding="utf-8",
-                                   env=dict(os.environ, CODEX_HOME=str(homes[0])))
+            records = [fixture.context_dir / name for name in ("project.json", "checkpointer.json")]
+            records.append(fixture.mei / "registry/continuity.yaml")
+            before = {path: path.read_bytes() for path in records}
+            cli = [sys.executable, "-X", "utf8", "-B"]
+            env = dict(os.environ, CODEX_HOME=str(homes[0]), CODEX_THREAD_ID="session-a")
+            # Use attachment-based selection as the native hook command does.
+            command = [*cli, str(ROOT / "scripts/continuity_adapters.py"), "--mei-root", str(fixture.mei), "--host", "gui1"]
+            envelope = {"cwd": str(fixture.repo), "session_id": "session-a"}
+            child = subprocess.run(command, input=json.dumps(dict(envelope, hook_event_name="PostCompact", trigger="auto")),
+                                   capture_output=True, encoding="utf-8", env=env)
             self.assertEqual(child.returncode, 0, child.stderr)
-            wire = json.loads(child.stdout)
-            recovered = json.loads(wire["systemMessage"].split(": ", 1)[1])
-            self.assertEqual(recovered["project"]["next_step"], project["next_step"])
-            self.assertEqual(recovered["project_sha256"], clean["project_sha256"])
-            self.assertEqual(recovered["status"], "needs_reconcile")
-            self.assertNotIn("event_diagnostics", recovered)
+            self.assertEqual(json.loads(child.stdout), {"continue": True})
             receipt = status(fixture.mei, fixture.repo)["events"]["gui1"]["PostCompact"]
             self.assertEqual(receipt["stage"], "finished")
+            self.assertEqual(receipt["reason"], "compact_observed")
+            self.assertEqual(receipt["trigger"], "auto")
+            self.assertEqual(receipt["context_id"], fixture.context_id)
+            self.assertEqual(receipt["status"], "needs_reconcile")
+            self.assertEqual(receipt["generation"], clean["checkpointer"]["generation"] + 1)
+            self.assertEqual(receipt["synced_generation"], clean["checkpointer"]["synced_generation"])
             self.assertFalse(receipt["native_event_verified"])
-            # A native invocation selects via attachment, not --context-id.
-            from continuity_adapters import main as adapter_main
-            import io
-            from contextlib import redirect_stdout
-            with patch("continuity_adapters._event_receipt", return_value="recorded") as record, \
-                    patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), \
-                    patch.dict(os.environ, CODEX_HOME=str(homes[0])), redirect_stdout(io.StringIO()):
-                self.assertEqual(adapter_main(["--mei-root", str(fixture.mei), "--host", "gui1"]), 0)
-                self.assertTrue(record.called)
-                self.assertEqual(record.call_args.args[0].context_id, "shared")
+
+            start = subprocess.run(command, input=json.dumps(dict(envelope, hook_event_name="SessionStart", source="compact")),
+                                   capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(start.returncode, 0, start.stderr)
+            wire = json.loads(start.stdout)
+            self.assertNotIn("systemMessage", wire)
+            self.assertEqual(wire["hookSpecificOutput"]["hookEventName"], "SessionStart")
+            cue = json.loads(wire["hookSpecificOutput"]["additionalContext"])
+            self.assertNotIn("project", cue)
+            self.assertNotIn(project["next_step"], start.stdout)
+            check = cue["continuity_check"]
+            self.assertEqual(check["source"], "compact")
+            self.assertEqual(check["status"], "pending_agent_readback")
+            self.assertFalse(check["checkpoint_allowed"])
+            self.assertFalse(check["recovery_verified"])
+            self.assertFalse(check["latest_progress_verified"])
+            expected = check["expected"]
+            self.assertEqual(expected["project_sha256"], clean["project_sha256"])
+            self.assertEqual(expected["index_sha256"], clean["index_sha256"])
+            self.assertEqual(expected["generation"], receipt["generation"])
+            self.assertEqual(expected["synced_generation"], receipt["synced_generation"])
+
+            read = subprocess.run([*cli, str(ROOT / "scripts/check_continuity.py"),
+                                   "--mei-root", str(fixture.mei), "--repo-root", str(fixture.repo),
+                                   "--context-id", expected["context_id"], "--selected-only",
+                                   "--expect-repo-id", expected["repo_id"],
+                                   "--expect-project-sha256", expected["project_sha256"],
+                                   "--expect-index-sha256", expected["index_sha256"],
+                                   "--expect-generation", str(expected["generation"]),
+                                   "--expect-synced-generation", str(expected["synced_generation"])],
+                                  capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(read.returncode, 0, read.stderr)
+            result = json.loads(read.stdout)
+            self.assertEqual(result["status"], "needs_reconcile")
+            self.assertEqual(result["project"], clean["project"])
+            self.assertEqual(result["project"]["next_step"], project["next_step"])
+            self.assertEqual(result["readback"]["status"], "matches_expected")
+            self.assertFalse(result["readback"]["generation_changed"])
+            self.assertEqual(result["readback"]["progress_coverage"], "not_verified")
+            self.assertFalse(result["readback"]["saved_task_authorized"])
+            self.assertFalse(result["handoff"]["can_save"])
+            self.assertEqual({path: path.read_bytes() for path in records}, before)
+
+    def test_compact_cue_can_verify_saved_bytes_without_resuming_or_verifying_progress(self):
+        case = json.loads((ROOT / "evals/cases/context-recall.json").read_text(encoding="utf-8"))["continuity"]
+        with fixture_root() as directory:
+            fixture, homes = self.fixture(directory)
+            attach(fixture.mei, fixture.repo, context_id="shared", host="gui2",
+                   session_id="source", role="writer", apply=True)
+            snapshot = load_context(fixture.repo, "shared", mei_root=fixture.mei)
+            reviewed = dict(snapshot["project"], next_step=case["old_saved_next_step"],
+                            blockers=[case["unknown_effect"]])
+            self.assertEqual(save_handoff(fixture.repo, "shared", snapshot, reviewed,
+                                         mei_root=fixture.mei, writer_session_id="gui2-source")["status"], "handoff_saved")
+            handle_lifecycle_event(fixture.repo, "shared", "precompact_auto",
+                                   mei_root=fixture.mei, writer_session_id="gui2-source")
+            cp_path = fixture.context_dir / "checkpointer.json"
+            before = cp_path.read_bytes()
+            env = dict(os.environ, CODEX_HOME=str(homes[1]), CODEX_THREAD_ID="observer")
+            cli = [sys.executable, "-X", "utf8", "-B"]
+            child = subprocess.run([*cli, str(ROOT / "scripts/continuity_adapters.py"),
+                                    "--mei-root", str(fixture.mei)], capture_output=True, encoding="utf-8", env=env,
+                                   input=json.dumps({"hook_event_name": "SessionStart", "source": "compact",
+                                                     "cwd": str(fixture.repo), "session_id": "observer"}))
+            self.assertEqual(child.returncode, 0, child.stderr)
+            cue = json.loads(json.loads(child.stdout)["hookSpecificOutput"]["additionalContext"])
+            check = cue["continuity_check"]
+            self.assertNotIn("project", cue)
+            self.assertNotIn(case["old_saved_next_step"], child.stdout)
+            self.assertNotIn(case["unknown_effect"], child.stdout)
+            self.assertEqual(check["saved_task_authorized"], case["authorizes_saved_task"])
+            expected = check["expected"]
+            opts = [*cli, str(ROOT / "scripts/check_continuity.py"), "--mei-root", str(fixture.mei),
+                    "--repo-root", str(fixture.repo), "--context-id", expected["context_id"], "--selected-only"]
+            for drift in (False, True):
+                cause = "0" * 64 if drift else expected["project_sha256"]
+                read = subprocess.run([*opts, "--expect-repo-id", expected["repo_id"],
+                                       "--expect-project-sha256", cause, "--expect-index-sha256", expected["index_sha256"],
+                                       "--expect-synced-generation", str(expected["synced_generation"]),
+                                       "--expect-generation", str(expected["generation"])],
+                                      capture_output=True, encoding="utf-8", env=env)
+                self.assertEqual(read.returncode, 2 if drift else 0, read.stderr)
+                result = json.loads(read.stdout)
+                self.assertNotIn("index", result)
+                self.assertEqual(result["readback"]["status"], "drift" if drift else case["readback_status"])
+                self.assertEqual(result["readback"]["saved_task_authorized"], case["authorizes_saved_task"])
+                self.assertEqual(result["readback"]["progress_coverage"], case["coverage_status"])
+                self.assertEqual(result["project"]["blockers"], [case["unknown_effect"]])
+                self.assertEqual(result["status"], "needs_reconcile")
+                self.assertFalse(result["handoff"]["can_save"])
+            self.assertEqual(cp_path.read_bytes(), before)
 
     def test_enrolled_save_uses_existing_permissions_and_preserves_guards(self):
         with fixture_root() as directory:
@@ -411,6 +533,12 @@ class EnrollmentTests(unittest.TestCase):
                 project_path.write_text(json.dumps(dict(project, stable_refs=[
                     {"kind": "file", "value": str(directory / "private.md")} ])), encoding="utf-8")
                 with self.assertRaisesRegex(ContinuityError, "input unavailable or invalid"):
+                    save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
+                                  writer_session_id="gui1-session-a")
+                self.assertEqual({path: path.read_bytes() for path in records}, saved_bytes)
+                project_path.write_text(json.dumps(dict(project, stable_refs=[
+                    {"kind": "file", "value": "moved.md"}])), encoding="utf-8")
+                with self.assertRaisesRegex(ContinuityError, "stable references are stale"):
                     save_enrolled(fixture.mei, fixture.repo, "shared", snapshot_path, project_path,
                                   writer_session_id="gui1-session-a")
                 self.assertEqual({path: path.read_bytes() for path in records}, saved_bytes)

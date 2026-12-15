@@ -18,7 +18,7 @@ from _common import ROOT
 from check_continuity import (
     ContinuityError, MAX_CHECKPOINTER_BYTES, MAX_INDEX_BYTES, MAX_INDEX_LINES,
     MAX_PROJECT_BYTES, _assert_no_reparse, _assert_private, _check_context_id,
-    _expected_paths, _read_json, _read_yaml, _safe_relative_path, _validate,
+    _expected_paths, _read_json, _read_yaml, _require_current_stable_refs, _safe_relative_path, _validate,
     load_context, repo_id_for,
 )
 from checkpoint_continuity import _context_lock, _record_bytes, _replace_record
@@ -37,6 +37,7 @@ def create_context(repo_root: Path, context_id: str, project: dict, *, mei_root:
     project_locator, checkpointer_locator = _expected_paths(repo_id, context_id)
     target = _safe_relative_path(mei_root, project_locator, "new project")
     project_raw = _record_bytes(project, "continuity-project.schema.json", target, MAX_PROJECT_BYTES)
+    _require_current_stable_refs(repo_root, project["stable_refs"])
     registry = mei_root / "registry"
     _assert_no_reparse(registry)
     registry.mkdir(exist_ok=True)

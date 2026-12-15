@@ -1,0 +1,17 @@
+{
+  "purpose": "Synthetic recall, stale evidence, and continuity boundaries",
+  "recall": {
+    "query": "交接核验 checkpoint contract",
+    "unrelated_query": "quasar magnetic dynamos",
+    "expected_rank": ["verified-checkpoint", "shared-checkpoint", "old-checkpoint"],
+    "due_note_reason": "review_due",
+    "private_foreign_marker": "FOREIGN_DESCRIPTION"
+  },
+  "continuity": {
+    "old_saved_next_step": "Inspect the synthetic external confirmation; do not retry blindly.",
+    "unknown_effect": "Synthetic request attempted; outcome has not been confirmed.",
+    "readback_status": "matches_expected",
+    "coverage_status": "not_verified",
+    "authorizes_saved_task": false
+  }
+}

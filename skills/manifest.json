@@ -4,7 +4,7 @@
     {
       "id": "mei-continuity",
       "install": "knowledge-governance/mei-continuity",
-      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "references/handoff.md", "scripts/entry.py"]
+      "files": ["SKILL.md", "agents/openai.yaml", "references/cases.md", "references/handoff.md", "references/inspection.md", "scripts/entry.py"]
     },
     {
       "id": "mei-curator",

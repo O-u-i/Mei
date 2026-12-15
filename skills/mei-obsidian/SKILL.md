@@ -1,6 +1,6 @@
 ---
 name: mei-obsidian
-description: Operate the configured Mei Obsidian review workbench for capture, proposal cards, previews, explicit apply, rejection, and drift checks.
+description: Inspect Mei Obsidian capture/review cards or render one explicit continuity status view. Workbench operations do not themselves approve proposed changes.
 ---
 
 # Mei Obsidian
@@ -16,6 +16,16 @@ root without generating `views/`, a second `index.md`, or a projection manifest.
 Explicit legacy projection is compatibility only and cannot target another
 canonical root or a nested namespace inside it. Preserve historical files and
 report drift rather than overwriting human changes.
+
+For one explicitly selected continuity context, invoke
+`continuity-status --repo-root <actual-git-root> --context-id <explicit-id>`
+through the installed entrypoint from the verified Mei checkout. It writes a
+Markdown preview **to stdout only**: saved-record integrity, latest progress
+coverage, and current-process write eligibility are separate readings.
+No note, checkpoint, history, or task is generated, and this is not an
+instruction to resume. Do not turn the preview into a persistent vault note
+without separate authorization. To take any continuity action, use
+`mei-continuity`; use the Curator only for an explicitly requested review.
 
 Human captures live in the direct root's `inbox/`; proposal cards live in
 `review/`. Neither is canonical merely because Obsidian displays it. A named

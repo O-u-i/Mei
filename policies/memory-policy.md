@@ -15,16 +15,24 @@ Use `profile` for stable personal background, `preferences` for expressed work c
 
 `MEMORY.md` is a bounded index, not a transcript or a second full corpus. A
 single-line YAML `description` (1–240 characters; legacy fallback: `scope`)
-provides its retrieval cue. Startup and no-ID CLI reads return only the bounded
-index; search returns discovery metadata. Note bodies require explicit IDs.
-Local validation or matching may inspect files without returning their bodies
-to model context. Internal whole-corpus maintenance is a separate API. A
+provides its retrieval cue. Startup provides a route only, not the catalog.
+Default installed recall is scoped to the current Git worktree, with explicit
+local note bindings and reviewed shared preferences/procedures. Unbound
+projects get no personal-library fallback. Browse the bounded index only under
+explicit authorized library inspection. Search returns discovery metadata;
+scoped body reads require allowed IDs and can bind to a discovered hash. Local
+validation may inspect the corpus without returning it to model context. A
 personal writer may create one reviewed low-risk note after checking its scope,
 stable ID, frontmatter, size, links, and privacy. Existing-note changes require
 the shared approved proposal handler. Archive or supersede an
 incorrect note explicitly; do not silently rewrite a conflicting claim. A note
 whose risk exceeds personal mode is marked for governed review rather than
 being treated as verified.
+
+An explicit Curator worklist can propose what to inspect next from named,
+authorized notes, redacted trajectories and bounded evidence. A candidate reason
+is not a decision to retire, rewrite or promote. The worklist never searches
+host transcripts or writes back to a source.
 
 For a reviewed project episode, keep concise current or scoped claims in governed canonical `domain` and `procedural` records. Personal Markdown notes may point to a project or feedback detail file, but that note is not a substitute for governed provenance. Governed records may list `references` to a local `memory/episodic/<episode-id>/INDEX.md`. Read that index and only the relevant detail files when the task needs historical context. Episodic references are dated evidence, not another canonical category, current project state, executable skills, or standing authorization. Preserve the source trajectory and mark unverified or time-bound details clearly. The reference directory remains local and Git-ignored.
 

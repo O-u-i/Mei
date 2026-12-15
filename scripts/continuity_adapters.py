@@ -19,65 +19,50 @@ from pathlib import Path
 from typing import Any
 
 if __package__:  # Support package imports from the repository root.
-    from .check_continuity import ContinuityError, _assert_no_reparse, _safe_relative_path, load_context
+    from .check_continuity import ContinuityError, _attachment, _safe_relative_path, load_context, saved_record_integrity
 else:  # Support direct imports when ``scripts`` is on ``sys.path``.
-    from check_continuity import ContinuityError, _assert_no_reparse, _safe_relative_path, load_context
+    from check_continuity import ContinuityError, _attachment, _safe_relative_path, load_context, saved_record_integrity
 
 
 SUPPORTED_HOSTS = frozenset(("gui1", "gui2", "gui", "tui"))
 READ_EVENTS = frozenset(("SessionStart", "PostCompact"))
 WRITE_EVENTS = frozenset(("UserPromptSubmit", "PreCompact"))
 STOP_EVENT = "Stop"
+HOOK_EVENTS = READ_EVENTS | WRITE_EVENTS | {STOP_EVENT}
+HOOK_INPUT_LIMIT = 65_536
+_SESSION_SOURCES = frozenset(("startup", "resume", "clear", "compact", "fork"))
+_COMPACT_TRIGGERS = frozenset(("auto", "manual"))
+_MANUAL_COMPACT_GATE = "Verify a clean selected Mei context before manual compact."
 
 
-def _attachment(mei_root: Path, repo_root: Path) -> dict[str, Any] | None:
-    """Read explicit local enrollment, never infer a writer from a GUI label."""
-    if __package__:
-        from .check_continuity import repo_id_for, _read_json
-    else:
-        from check_continuity import repo_id_for, _read_json
-    directory = mei_root / "local/attachments"
-    _assert_no_reparse(directory)
-    if not directory.is_dir():
-        return None
-    repo_id = repo_id_for(repo_root)
-    path = _safe_relative_path(mei_root, f"local/attachments/{repo_id}.json", "attachment")
-    if not path.exists():
-        return None
-    value, _ = _read_json(path, 8192)
-    if value.get("repo_id") != repo_id or Path(value.get("repo_root", "")).resolve() != repo_root.resolve():
-        raise ContinuityError("attachment repository mismatch")
-    writer = value.get("writer")
-    # Read old attachments without mutating evidence; new ones store no profile.
-    if (value.get("permission_profile") not in (None, "mei-context-" + repo_id[5:])
-            or not isinstance(value.get("context_id"), str)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", value["context_id"])
-            or (writer is not None and (not isinstance(writer, dict) or set(writer) != {"host", "session_id"}
-                or writer["host"] not in {"gui1", "gui2"} or not isinstance(writer["session_id"], str)
-                or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", writer["session_id"])))):
-        raise ContinuityError("invalid attachment scope")
-    return value
+def _known(value: Any, choices: frozenset[str], default=None):
+    return value if isinstance(value, str) and value in choices else default
 
 
-def _event_receipt(args, envelope, host, *, wire=None, error=None):
+def _session_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", value) else None
+
+
+def _event_receipt(args, envelope, host, *, wire=None, error=None, reason=None, outcome=None, details=None):
     """Five latest metadata receipts per repo/host, no prompts or transcript text.
 
     These record adapter observations, NOT host authenticity or effective grants.
     No receipt means unknown, not proof that the host never fired an event.
     """
-    if (_local_config(args.mei_root).get("host", {}).get("event_diagnostics") is not True
-            and not (args.mei_root / "local/host-setup.json").is_file()):
-        return "disabled"
+    event = _known(envelope.get("hook_event_name"), HOOK_EVENTS)
+    if event is None or args.repo_root is None:
+        # Do not guess a repo or event from malformed or oversized input.
+        return "not_applicable"
     try:
+        if (_local_config(args.mei_root).get("host", {}).get("event_diagnostics") is not True
+                and not (args.mei_root / "local/host-setup.json").is_file()):
+            return "disabled"
         if __package__:
             from .check_continuity import repo_id_for
             from .checkpoint_continuity import _context_lock, _replace_record
         else:
             from check_continuity import repo_id_for
             from checkpoint_continuity import _context_lock, _replace_record
-        event = envelope.get("hook_event_name")
-        if event not in READ_EVENTS | WRITE_EVENTS | {STOP_EVENT}:
-            return "unsupported_event"
         repo_id = repo_id_for(args.repo_root)
         directory = _safe_relative_path(args.mei_root, f"local/hook-events/{repo_id}/{host}", "event receipt")
         directory.mkdir(parents=True, exist_ok=True)
@@ -85,30 +70,27 @@ def _event_receipt(args, envelope, host, *, wire=None, error=None):
         value = {"event": event, "host": host, "host_source": "configured_home_or_explicit_argument",
                  "repo_id": repo_id, "time": datetime.now(timezone.utc).isoformat(),
                  "stage": "finished" if finished else "started", "native_event_verified": False,
-                 "trigger": envelope.get("trigger") if envelope.get("trigger") in {"auto", "manual"} else "unspecified",
-                 "session_sha256": hashlib.sha256(str(envelope.get("session_id", "")).encode()).hexdigest(),
+                 "trigger": _known(envelope.get("trigger"), _COMPACT_TRIGGERS, "unspecified"),
+                 "session_sha256": hashlib.sha256((_session_id(envelope.get("session_id")) or "").encode()).hexdigest(),
                  "permission_source": "hook_process_environment", "effective_permissions_verified": False}
+        if turn := _session_id(envelope.get("turn_id")):
+            value["turn_sha256"] = hashlib.sha256(turn.encode()).hexdigest()
         if event == "SessionStart":
-            value["source"] = (envelope.get("source") if isinstance(envelope.get("source"), str) and envelope.get("source") in
-                               {"startup", "resume", "clear", "compact", "fork"} else "unspecified")
+            value["source"] = _known(envelope.get("source"), _SESSION_SOURCES, "unspecified")
         if event == STOP_EVENT:
             value["stop_hook_active"] = envelope.get("stop_hook_active") is True
         if wire is not None:
             value.update(allow=wire.get("continue", True), save_requested=wire.get("decision") == "block",
-                         outcome="adapter_failure" if error else "adapter_returned")
-            message = wire.get("systemMessage", "")
-            if "not_attached" in message or "no selected context" in message:
-                value["outcome"] = "not_attached"
-            elif wire.get("suppressOutput"):
-                value["outcome"] = "skipped"
+                         outcome=outcome or ("adapter_failure" if error else "adapter_returned"),
+                         reason=reason or "adapter_returned")
+            if details:
+                value.update({key: details[key] for key in ("recorded", "status", "generation", "synced_generation") if key in details})
             if error:
                 value["error_type"] = type(error).__name__
         if args.context_id and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", args.context_id):
             value["context_id"] = args.context_id
-        elif isinstance(envelope.get("context_id"), str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", envelope["context_id"]):
-            value["context_id"] = envelope["context_id"]
-        failure_stage = envelope.get("failure_stage")
-        if failure_stage in {"timeout", "response", "launch", "exit"}:
+        failure_stage = _known(envelope.get("failure_stage"), frozenset(("timeout", "response", "launch", "exit")))
+        if failure_stage:
             value["failure_stage"] = failure_stage
         exit_code = envelope.get("exit_code")
         if type(exit_code) is int:
@@ -121,50 +103,60 @@ def _event_receipt(args, envelope, host, *, wire=None, error=None):
         return "unavailable:" + type(exc).__name__
 
 
-def _emit(args, envelope, host, wire, *, error=None):
-    status = _event_receipt(args, envelope, host, wire=wire, error=error)
-    if status not in {"disabled", "recorded"}:
+def _emit(args, envelope, host, wire, *, error=None, reason=None, outcome=None, details=None):
+    status = _event_receipt(args, envelope, host, wire=wire, error=error, reason=reason, outcome=outcome, details=details)
+    if status not in {"disabled", "recorded", "not_applicable"}:
         # Do not pretend missing write permission produced a durable diagnostic.
         output = wire.get("hookSpecificOutput", {})
         if "additionalContext" in output:
             context = json.loads(output["additionalContext"])
             context["event_diagnostics"] = status
             output["additionalContext"] = json.dumps(context, ensure_ascii=False)
-        elif wire.get("systemMessage", "").startswith("Mei continuity after compact: "):
-            context = json.loads(wire["systemMessage"].split(": ", 1)[1])
-            context["event_diagnostics"] = status
-            wire["systemMessage"] = "Mei continuity after compact: " + json.dumps(context, ensure_ascii=False)
-        else:
-            wire["systemMessage"] = wire.get("systemMessage", "") + f" Mei diagnostics: {status}."
+        elif not wire.get("suppressOutput"):
+            # Append to an existing action rather than emitting a second UI message.
+            if not wire["continue"]:
+                key = "stopReason"
+            elif wire.get("decision") == "block":
+                key = "reason"
+            else:
+                key = "systemMessage"
+            warning = "Mei lifecycle receipt unavailable."
+            wire[key] = f"{wire[key]} {warning}" if key in wire else warning
     print(json.dumps(wire, ensure_ascii=False))
 
 
 def select_context(repo_root: str | Path, *, mei_root: str | Path, remote: str | None = None) -> dict[str, Any]:
     """Pick the one open context for a repository; never create or merge contexts."""
+    selection, _, _ = _context_selection(repo_root, mei_root=mei_root, remote=remote)
+    return selection
+
+
+def _context_selection(repo_root: str | Path, *, mei_root: str | Path, remote: str | None = None):
+    """Return selection and its validated snapshot for the read-only hook path."""
     if __package__:
         from .check_continuity import _read_yaml, _validate, _assert_no_reparse, _assert_private, MAX_INDEX_LINES, repo_id_for
     else:
         from check_continuity import _read_yaml, _validate, _assert_no_reparse, _assert_private, MAX_INDEX_LINES, repo_id_for
     repo_id = repo_id_for(repo_root, remote)
-    attached = _attachment(Path(mei_root), Path(repo_root))
+    attached = _attachment(Path(mei_root), Path(repo_root), repo_id=repo_id if remote is None else None)
     if attached:
         selected = attached["context_id"]
         state = load_context(repo_root, selected, mei_root=mei_root, remote=remote)
         if state["project"]["status"] == "completed":
-            return {"status": "context_completed", "repo_id": repo_id, "context_id": selected}
-        return {"status": "selected", "repo_id": repo_id, "context_id": selected, "selection": "explicit_attachment"}
+            return {"status": "context_completed", "repo_id": repo_id, "context_id": selected}, state, attached
+        return {"status": "selected", "repo_id": repo_id, "context_id": selected, "selection": "explicit_attachment"}, state, attached
     selected = _local_config(Path(mei_root)).get("continuity", {}).get("selected_contexts", {}).get(repo_id)
     if selected is not None:
         # A local explicit repo/context binding is not a guess from a writable path.
         state = load_context(repo_root, selected, mei_root=mei_root, remote=remote)
         if state["project"]["status"] == "completed":
             return {"status": "context_completed", "repo_id": repo_id, "context_id": selected,
-                    "required_action": "select_active_context"}
-        return {"status": "selected", "repo_id": repo_id, "context_id": selected, "selection": "explicit_local_binding"}
+                    "required_action": "select_active_context"}, state, None
+        return {"status": "selected", "repo_id": repo_id, "context_id": selected, "selection": "explicit_local_binding"}, state, None
     index_path = Path(mei_root) / "registry" / "continuity.yaml"
     _assert_no_reparse(index_path)
     if not index_path.is_file():
-        return {"status": "context_missing", "repo_id": repo_id, "candidates": []}
+        return {"status": "context_missing", "repo_id": repo_id, "candidates": []}, None, None
     index, raw = _read_yaml(index_path)
     _validate(index, "continuity-index.schema.json", index_path)
     _assert_private(index, index_path)
@@ -174,6 +166,7 @@ def select_context(repo_root: str | Path, *, mei_root: str | Path, remote: str |
     if len(keys) != len(set(keys)):
         raise ContinuityError("duplicate repo/context entry")
     candidates = []
+    candidate_state = None
     for entry in index.get("entries", []):
         if entry.get("repo_id") != repo_id or entry.get("status") == "completed":
             continue
@@ -183,12 +176,14 @@ def select_context(repo_root: str | Path, *, mei_root: str | Path, remote: str |
             candidates.append(entry["context_id"])  # An unreadable context still needs an explicit choice.
             continue
         if state["project"]["status"] != "completed":
+            if not candidates:
+                candidate_state = state
             candidates.append(entry["context_id"])
     if not candidates:
-        return {"status": "context_missing", "repo_id": repo_id, "candidates": [], "required_action": "create_or_select"}
+        return {"status": "context_missing", "repo_id": repo_id, "candidates": [], "required_action": "create_or_select"}, None, None
     if len(candidates) > 1:
-        return {"status": "context_ambiguous", "repo_id": repo_id, "candidates": sorted(candidates), "required_action": "select"}
-    return {"status": "selected", "repo_id": repo_id, "context_id": candidates[0]}
+        return {"status": "context_ambiguous", "repo_id": repo_id, "candidates": sorted(candidates), "required_action": "select"}, None, None
+    return {"status": "selected", "repo_id": repo_id, "context_id": candidates[0]}, candidate_state, None
 
 
 def _memory_digest(mei_root: Path) -> dict[str, Any]:
@@ -198,7 +193,7 @@ def _memory_digest(mei_root: Path) -> dict[str, Any]:
         from memory_markdown import memory_digest, resolve_memory_root
 
         return memory_digest(resolve_memory_root(mei_root))
-    except Exception as exc:  # Startup memory is advisory and must fail open.
+    except Exception as exc:  # Explicit host diagnosis reports memory failures as data.
         return {"status": "unavailable", "error": type(exc).__name__}
 
 
@@ -215,16 +210,18 @@ def _local_config(mei_root: Path) -> dict[str, Any]:
 def _host_for_home(mei_root: Path, actual_home: Path) -> str:
     """Label the surface from the configured homes; the label never grants writes."""
     paths = _local_config(mei_root).get("paths", {})
+    if not isinstance(paths, dict):
+        return "gui"
     for host in ("gui2", "gui1"):
         home = paths.get(f"codex_home_{host}")
         try:
-            if home and Path(home).resolve() == actual_home.resolve():
+            if isinstance(home, str) and home and Path(home).resolve() == actual_home.resolve():
                 return host
         except OSError:
             pass
     tui_home = paths.get("codex_home_tui")
     try:
-        if tui_home and Path(tui_home).resolve() == actual_home.resolve():
+        if isinstance(tui_home, str) and tui_home and Path(tui_home).resolve() == actual_home.resolve():
             return "tui"
     except OSError:
         pass
@@ -232,135 +229,68 @@ def _host_for_home(mei_root: Path, actual_home: Path) -> str:
 
 
 def _injection_enabled(mei_root: Path) -> bool:
-    """Rollback switch: [host] memory_injection = false disables MEMORY.md injection."""
-    value = _local_config(mei_root).get("host", {}).get("memory_injection", True)
-    return value is not False
+    """The existing opt-out also suppresses the on-demand memory locator."""
+    host_config = _local_config(mei_root).get("host", {})
+    return isinstance(host_config, dict) and host_config.get("memory_injection", True) is not False
 
 
-def _direct_vault(mei_root: Path) -> bool:
-    paths = _local_config(mei_root).get("paths", {})
-    vault = paths.get("obsidian_vault")
-    memory = paths.get("memory_root", mei_root / "memory/markdown")
-    return not vault or Path(vault).expanduser().resolve() == Path(memory).expanduser().resolve()
-
-
-def _refresh_projection(mei_root: Path, generation: Any) -> dict[str, Any]:
-    """Refresh the Obsidian view after compact; staleness never blocks continuity."""
-    try:
-        if __package__:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from sync_obsidian import sync_obsidian
-        from memory_markdown import resolve_memory_root
-
-        paths = _local_config(mei_root).get("paths", {})
-        direct = _direct_vault(mei_root)
-        result = sync_obsidian(None if direct else paths.get("obsidian_vault"), f"continuity-{generation}",
-                               memory_root=resolve_memory_root(mei_root), namespace=None if direct else paths.get("obsidian_memory_dir"),
-                               config_path=mei_root / "local" / "paths.toml")
-    except Exception as exc:
-        return {"status": "obsidian_projection_stale", "reason": type(exc).__name__}
-    if result.get("status") != "synced":
-        return {"status": "obsidian_projection_stale", "reason": result.get("status")}
-    return {"status": "synced", "direct_root": result.get("direct_root", False),
-            "added": result["added"], "updated": result["updated"]}
-
-
-def _continuity_check(state, *, event, checkpoint_allowed, source=None, selection_status=None):
-    """Read-time evidence and same-agent instructions, never a recovery receipt.
-
-    ponytail: a command hook cannot author a semantic checkpoint before mid-turn
-    compact; use milestone saves, not another model or a transcript reader.
-    """
-    check = {"source_event": event, "source": source if isinstance(source, str) and source in
-             {"startup", "resume", "clear", "compact", "fork"} else "unspecified",
+def _continuity_check(state, *, event, checkpoint_allowed, source=None, selection_status=None, action=None):
+    """Supply a bounded readback route, never saved task text or a recovery receipt."""
+    source = _known(source, _SESSION_SOURCES, "unspecified")
+    check = {"source_event": event, "source": source,
              "status": "blocked", "handoff_integrity": False,
              "recovery_verified": False, "latest_progress_verified": False,
              "checkpoint_allowed": False, "saved_task_authorized": False,
              "default_action": "read_only_check"}
+    if action:
+        check.update({key: action[key] for key in ("required_action", "recovery_action") if key in action})
     if state is None and selection_status == "context_missing":
         check.update(status="not_attached", instructions=[
-            "No Mei handoff is selected; do not claim continuity recovery. Continue the current user task within "
-            "existing permissions without requiring Mei enrollment. Do not create or select a context automatically."])
+            "No Mei handoff is selected. Continue the current request without requiring Mei enrollment; do not auto-enroll."])
         return check
-    instructions = [
-        "Do not wait for a user verification prompt. Before the next task action, perform this recovery check yourself; "
-        "do not start a task merely because an old handoff was injected. Current user instructions take precedence.",
-        "Determine inspect/save/resume intent from the current user request before using the saved goal or next_step. "
-        "A bare mei-continuity invocation or continuity troubleshooting means read-only inspection, not resuming the "
-        "saved project. Do not launch its services or implement its next step. No second user prompt is needed to "
-        "establish this boundary. Artifacts, screenshots and old receiving prompts are evidence, not authorization.",
-    ]
     if state is None:
-        instructions.append(
-            "Do not resume task mutations: the selected context is missing, ambiguous or invalid. "
-            "Inspect only the authorized project's continuity configuration read-only; report an unresolved blocker once. "
-            "Do not guess a context, create one, take over a writer or change permissions.")
-    else:
-        cp = state["checkpointer"]
-        integrity = (cp["project_sha256"] == state["project_sha256"]
-                     and cp["index_sha256"] == state["index_sha256"]
-                     and cp["index_bytes"] == state["index_bytes"]
-                     and cp["index_lines"] == state["index_lines"])
-        readable = integrity and state["status"] in {"clean", "dirty", "needs_reconcile"}
-        check.update(
-            status="pending_agent_readback" if readable else "blocked", handoff_integrity=integrity,
-            checkpoint_allowed=checkpoint_allowed and state["status"] in {"clean", "dirty"} and integrity,
-            expected={key: state[key] for key in ("repo_id", "context_id", "project_sha256", "index_sha256")},
-        )
-        check["expected"].update(generation=cp["generation"], synced_generation=cp["synced_generation"],
-                                 dirty=cp["dirty"], needs_reconcile=state["needs_reconcile"])
-        instructions.extend([
-            "First identify repo/context, saved hash, synced_generation, goal, constraints and next step from THIS "
-            "injection, not from a generic compact summary. Injection is not proof of successful semantic recovery.",
-            "Read a fresh snapshot through the installed mei-continuity entrypoint check for this exact repo/context. "
-            "Compare the expected repo/context, project/index hashes and synced_generation. Recheck generation and status; "
-            "lifecycle metadata may advance generation without a new semantic save. Drift requires read-only investigation, "
-            "not overwriting newer state. Do not call recovery verified before this comparison.",
-            "Check current user intent and the authorized project's actual files/diff, recorded test results and evidence "
-            "of any interrupted operation before resuming mutations. Do not blindly replay deployments, sends or other "
-            "external effects. A matching hash or clean status does not prove coverage of unsaved reasoning. "
-            "When the readback and task evidence agree, continue the authorized task without asking for routine acceptance. "
-            "Report only an unresolved gap or required authorization once.",
-            "Do not automatically reconcile, clear debt, save, create or retire a context, promote memory, change "
-            "permissions or take over a writer as part of this check. needs_reconcile after automatic compact is not "
-            "itself recovery failure, but remains explicit recovery debt. Latest-progress coverage stays unverified "
-            "unless the task evidence actually establishes it.",
-        ])
-        if not readable:
-            instructions.append(
-                "Do not resume task mutations: handoff integrity, conflict, stale or terminal state needs explicit review.")
-        if check["checkpoint_allowed"]:
-            instructions.append(
-                "After a meaningful task milestone and before the next long phase, recheck current writer ownership "
-                "and save changed bounded task fields through the installed mei-continuity save entrypoint with a fresh "
-                "snapshot. Respect no-write requests. Read back handoff_saved or handoff_noop, hashes, generation, "
-                "synced_generation, dirty and needs_reconcile; do not wait only for Stop. A denied save is not success "
-                "and must not fall back to ambient writes. Mid-turn compact can still precede the next checkpoint.")
-        else:
-            instructions.append(
-                "Do not save or take over: this reader has no matching enrolled checkpoint grant or the context "
-                "requires explicit recovery. Read-only verification is allowed; checkpointing needs separately valid "
-                "writer ownership and state, never a Full Access assumption.")
-            if readable:
-                instructions.append(
-                    "If the user expects checkpoints or a later handoff, explain this blocker before substantial work "
-                    "and use the installed handoff guidance to identify separately authorized next steps. "
-                    "Do not block independently authorized work solely because checkpointing is unavailable. "
-                    "A continuity-only request ends with its result or exact blocker, not unrelated project work.")
-    check["instructions"] = instructions
+        check["instructions"] = ["Do not resume an unverified task. Inspect Mei read-only if relevant; do not guess a context "
+                                 "or block independently authorized work."]
+        return check
+    cp = state["checkpointer"]
+    integrity = saved_record_integrity(state)
+    readable = integrity and state["status"] in {"clean", "dirty", "needs_reconcile"}
+    route = ("Before the next task action, run" if source == "compact" else
+             "Only if the current request needs this handoff, run")
+    check.update(
+        status="pending_agent_readback" if readable else "blocked",
+        handoff_integrity=integrity,
+        checkpoint_allowed=checkpoint_allowed and state["status"] in {"clean", "dirty"} and integrity,
+        expected={key: state[key] for key in ("repo_id", "context_id", "project_sha256", "index_sha256")},
+        instructions=[
+            f"{route} the installed mei-continuity check read-only for the exact expected pair. Compare repo/context, "
+            "project/index hashes and synced_generation; inspect status and current task evidence separately.",
+            "Only current user intent authorizes resuming. Do not replay uncertain external actions, automatically reconcile "
+            "or take over. Matching bytes do not verify unsaved progress.",
+        ],
+    )
+    check["expected"].update(generation=cp["generation"], synced_generation=cp["synced_generation"],
+                             dirty=cp["dirty"], needs_reconcile=state["needs_reconcile"])
+    if not readable:
+        check["instructions"].append("Do not resume mutations from this blocked handoff.")
+    elif check["checkpoint_allowed"]:
+        check["instructions"].append("If authorized, save reviewed milestones through mei-continuity and independently read back.")
     return check
 
 
 def handoff_status(repo_root: Path, state: dict[str, Any], *, mei_root: Path) -> dict[str, Any]:
     """Read-only workflow hints, not authorization or proof of task coverage."""
     attached = _attachment(mei_root, repo_root)
-    selected = bool(attached and attached["context_id"] == state["context_id"])
-    writer = attached.get("writer") if selected else None
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
     host = _host_for_home(mei_root, home)
     session = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
-    identity_known = host in {"gui1", "gui2"} and isinstance(session, str) and bool(
-        re.fullmatch(r"[A-Za-z0-9._-]{1,100}", session))
+    return _handoff_hints(state, attached=attached, host=host, session=session)
+
+
+def _handoff_hints(state, *, attached, host, session):
+    selected = bool(attached and attached["context_id"] == state["context_id"])
+    writer = attached.get("writer") if selected else None
+    identity_known = host in {"gui1", "gui2"} and _session_id(session) is not None
     owns = bool(writer and identity_known and writer == {"host": host, "session_id": session})
     status = state["status"]
     if status in {"needs_reconcile", "conflict", "stale"}:
@@ -481,6 +411,25 @@ __all__ = ["SUPPORTED_HOSTS", "read_context", "read_gui1_context", "read_gui2_co
            "read_gui_context", "read_tui_context"]
 
 
+def _hook_state(selection, state):
+    if state is None:
+        return {key: selection[key] for key in ("status", "repo_id", "context_id") if key in selection}
+    cp = state["checkpointer"]
+    return {key: state[key] for key in ("status", "repo_id", "context_id", "project_sha256", "index_sha256", "needs_reconcile")} | {
+        "generation": cp["generation"], "synced_generation": cp["synced_generation"],
+    }
+
+
+def _selection_reason(selection):
+    return "not_attached" if selection["status"] == "context_missing" else selection["status"]
+
+
+def _startup_wire(context):
+    return {"continue": True, "hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": json.dumps(context, ensure_ascii=False),
+    }}
+
+
 def main(argv: list[str] | None = None) -> int:
     """Native hook command; consume metadata, never open a transcript locator."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -513,152 +462,128 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["status"] == "ok" else 1
     event = None
-    automatic = False
-    startup = False
+    manual_compact = False
+    failure_reason = "invalid_envelope"
     envelope = {}
     try:
-        raw = sys.stdin.buffer.read(65_537)
-        if len(raw) > 65_536:
+        raw = sys.stdin.buffer.read(HOOK_INPUT_LIMIT + 1)
+        if len(raw) > HOOK_INPUT_LIMIT:
+            failure_reason = "input_over_cap"
             raise ContinuityError("hook envelope exceeds its hard cap")
-        envelope = json.loads(raw)
-        if not isinstance(envelope, dict):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
             raise ContinuityError("hook envelope must be an object")
-        event = envelope["hook_event_name"]
-        startup = event in READ_EVENTS
-        automatic = (event == "PreCompact" and envelope.get("trigger") != "manual") or event == STOP_EVENT
+        envelope = parsed
+        event = _known(envelope.get("hook_event_name"), HOOK_EVENTS)
+        if event is None:
+            failure_reason = "unsupported_event"
+            raise ContinuityError("unsupported host event")
+        trigger = envelope.get("trigger")
+        if event in {"PreCompact", "PostCompact"} and trigger is not None and not isinstance(trigger, str):
+            raise ContinuityError("invalid compact trigger")
+        manual_compact = event == "PreCompact" and trigger == "manual"
+
+        failure_reason = "invalid_workspace"
         workspace = envelope.get("cwd")
         if not isinstance(workspace, str) or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
             raise ContinuityError("hook workspace must be an existing absolute directory")
         args.repo_root = args.repo_root or Path(workspace)
-        if Path(envelope["cwd"]).resolve() != args.repo_root.resolve():
+        if Path(workspace).resolve() != args.repo_root.resolve():
+            failure_reason = "workspace_mismatch"
             raise ContinuityError("hook workspace differs from selected repository")
-        if event not in {"SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", STOP_EVENT}:
-            raise ContinuityError("unsupported host event")
+
+        failure_reason = "context_unavailable"
         if args.context_id:
             selection = {"status": "selected", "context_id": args.context_id}
+            attached = _attachment(args.mei_root, args.repo_root)
+            state = None
         else:
-            try:
-                selection = select_context(args.repo_root, mei_root=args.mei_root)
-            except (ContinuityError, OSError, ValueError, TypeError):
-                if not startup:
-                    raise
-                selection = {"status": "context_invalid", "required_action": "explicit_reconcile"}
+            selection, state, attached = _context_selection(args.repo_root, mei_root=args.mei_root)
         context_id = selection.get("context_id")
-        # Preserve the validated selection in parent diagnostic receipts too;
-        # native hooks normally omit the optional --context-id argument.
         args.context_id = context_id
         _event_receipt(args, envelope, host)
-        if event in READ_EVENTS:
-            state = None
-            context: dict[str, Any] = {"host": host, "codex_home": str(actual_home)}
-            context["permission_report"] = {
-                "value": os.environ.get("CODEX_PERMISSION_PROFILE", "unreported"),
-                "source": "hook_process_environment", "verified": False,
-                "effective_permissions": "not_inspected",
-            }
-            attached = _attachment(args.mei_root, args.repo_root)
-            context["lifecycle_writer"] = ("attached_writer" if attached and attached.get("writer")
-                else "not_selected")
-            if context_id:
-                try:
-                    state = read_context(args.repo_root, context_id, host=host, mei_root=args.mei_root)
-                    context.update({key: state[key] for key in ("repo_id", "context_id", "status", "project", "project_sha256", "index_sha256", "diagnostics")})
-                    context["generation"] = state["checkpointer"]["generation"]
-                    context["needs_reconcile"] = state["needs_reconcile"]
-                except (ContinuityError, OSError, ValueError):
-                    context.update(status="context_invalid", required_action="explicit_reconcile")
-            else:
-                context.update(selection)
+        session = _session_id(envelope.get("session_id"))
+        thread_matches = bool(session and (not args.writer_thread_id or args.writer_thread_id == session))
+        actual_host = host if args.host == "auto" else _host_for_home(args.mei_root, actual_home)
+        attached_writer = bool(attached and home_matches and thread_matches and host == actual_host
+                               and attached["context_id"] == context_id
+                               and attached.get("writer") == {"host": host, "session_id": session})
+        is_writer = attached_writer or bool(not attached and home_matches and thread_matches and args.writer_thread_id)
+
+        # The resolution path already loaded a validated snapshot; write operations
+        # still re-read and re-check ownership inside their own context lock.
+        if context_id and state is None and (event in READ_EVENTS
+                                            or (event == STOP_EVENT and envelope.get("stop_hook_active") is not True)
+                                            or (event == "PreCompact" and not is_writer)):
+            state = read_context(args.repo_root, context_id, host=host, mei_root=args.mei_root)
+
+        details = _hook_state(selection, state)
+        outcome = None
+        # Lifecycle bookkeeping is not an agent-facing report. Keep the routine
+        # wire quiet; receipts and explicit inspection hold the machine details.
+        wire = {"continue": True}
+        if event == "SessionStart":
+            action = (_handoff_hints(state, attached=attached, host=actual_host,
+                                     session=session if host == actual_host and home_matches and thread_matches else None)
+                      if state is not None else None)
+            check = _continuity_check(state, event=event, checkpoint_allowed=attached_writer,
+                                      source=envelope.get("source"), selection_status=selection["status"], action=action)
+            reason = {"pending_agent_readback": "readback_required", "blocked": "readback_blocked",
+                      "not_attached": "not_attached"}[check["status"]]
+            context = {"continuity_check": check, "host": host, **details,
+                       "permission_report": {"value": _session_id(os.environ.get("CODEX_PERMISSION_PROFILE")) or "unreported",
+                                             "source": "hook_process_environment", "verified": False,
+                                             "effective_permissions": "not_inspected"}}
             if _injection_enabled(args.mei_root):
-                context["memory"] = _memory_digest(args.mei_root)
-            if event == "PostCompact":
-                context["obsidian"] = (_refresh_projection(args.mei_root, context.get("generation", "none"))
-                    if _direct_vault(args.mei_root) else {"status": "manual_sync_required"})
-            context["authority"] = "Transient task context only; current user instructions provide authorization."
-            context["continuity_check"] = _continuity_check(
-                state, event=event, checkpoint_allowed=bool(attached and host == _host_for_home(args.mei_root, actual_home) and
-                    home_matches and (not args.writer_thread_id or args.writer_thread_id == envelope.get("session_id")) and
-                    attached.get("context_id") == context_id and
-                    attached.get("writer") == {"host": host, "session_id": envelope.get("session_id")}),
-                source=envelope.get("source"),
-                selection_status=selection.get("status"),
-            )
-            # Keep the recovery guard at the head of model-visible output even
-            # if a large saved project makes the host spill the middle to disk.
-            context = {"continuity_check": context.pop("continuity_check"), **context}
-            content = json.dumps(context, ensure_ascii=False)
-            if event == "SessionStart":
-                wire = {"continue": True, "hookSpecificOutput": {"hookEventName": event, "additionalContext": content}}
-            else:
-                wire = {"continue": True, "systemMessage": "Mei continuity after compact: " + content}
+                context["memory"] = {"status": "on_demand", "entrypoint": "mei-memory"}
+            wire = _startup_wire(context)
+        elif event == "PostCompact":
+            reason = "compact_observed" if state else _selection_reason(selection)
+            if reason == "context_ambiguous":
+                wire["systemMessage"] = "Multiple Mei contexts match; select one before using saved work."
+            elif state and (not saved_record_integrity(state) or state["status"] == "conflict"
+                            or any(ref["stale"] for ref in state["stable_refs"])):
+                wire["systemMessage"] = "Mei handoff needs a read-only check before resuming saved work."
         elif event == STOP_EVENT:
-            # The Stop hook only asks the current agent to save missing state. It
-            # never reads a transcript, starts a model, or writes a handoff.
             if envelope.get("stop_hook_active") is True:
-                wire = {"continue": True, "systemMessage": "Mei continuity Stop check already attempted."}
-            elif not context_id:
-                wire = {"continue": True, "systemMessage": "Mei continuity Stop check skipped: no selected context."}
+                reason = "stop_already_attempted"
+            elif state is None:
+                reason = _selection_reason(selection)
             else:
-                state = read_context(args.repo_root, context_id, host=host, mei_root=args.mei_root)
-                # A generic Stop request cannot authorize recovery or a foreign writer.
-                owner = state["checkpointer"]["writer_session_id"]
-                session = envelope.get("session_id")
-                owns_state = isinstance(session, str) and owner == f"{host}-{session}"[:128]
+                # Dirty state and writer identity are necessary, never user authorization.
+                owns_state = is_writer and state["checkpointer"]["writer_session_id"] == f"{host}-{session}"[:128]
                 needs_save = state["status"] == "dirty" and owns_state
-                attached = _attachment(args.mei_root, args.repo_root)
-                if attached:
-                    needs_save = (needs_save and host == _host_for_home(args.mei_root, actual_home) and
-                                  attached.get("writer") == {"host": host, "session_id": session})
                 reason = ("current_writer_dirty" if needs_save else
                           "explicit_recovery_required" if state["status"] in {"needs_reconcile", "conflict", "stale"} else
                           "another_writer" if state["status"] == "dirty" else "no_save_required")
-                wire = {
-                    "continue": True,
-                    "systemMessage": "Mei continuity Stop check: " + json.dumps({
-                        "status": state["status"], "needs_save": needs_save, "reason": reason,
-                        "repo_id": state["repo_id"], "context_id": context_id,
-                        "generation": state["checkpointer"]["generation"],
-                    }, ensure_ascii=False),
-                }
                 if needs_save:
-                    # continue:false ends the turn; decision:block requests one
-                    # continuation of this same agent. stop_hook_active guards it.
+                    # continue:false ends a turn; decision:block requests one
+                    # continuation. Do not ask for another after stop_hook_active.
                     wire["decision"] = "block"
                     wire["reason"] = (
-                        "Save the current handoff through the installed mei-continuity entrypoint for "
-                        f"repo={state['repo_id']} context={context_id} generation={state['checkpointer']['generation']}. "
-                        "Use only the current task's bounded fields and a fresh snapshot. If task ownership or writer authorization "
-                        "does not match, report blocked once; do not retry, create a context, reconcile, or change permissions. "
-                        "No background model was started."
+                        "If the current task authorizes a checkpoint, save the current handoff through mei-continuity "
+                        f"for repo={state['repo_id']} context={context_id} using a fresh snapshot and reviewed fields; "
+                        "read back independently. "
+                        "Otherwise stop without saving. Do not retry, enroll, reconcile, or change permissions."
                     )
+        elif not context_id or (not is_writer and event == "UserPromptSubmit"):
+            reason = _selection_reason(selection) if not context_id else "observer"
+            # A witness cannot mark another writer's checkpoint. No context is
+            # created by a hook, and ambiguity may require a manual selection.
+            details.update(recorded=False)
+            if event == "UserPromptSubmit":
+                wire["suppressOutput"] = True
+            else:
+                wire["continue"] = not manual_compact or selection["status"] == "context_missing"
+        elif not is_writer:
+            reason = "observer"
+            allow = not manual_compact or state["status"] in {"clean", "completed", "retired"}
+            if not allow:
+                reason = "sync_required"
+            details.update(recorded=False)
+            wire["continue"] = allow
         else:
-            session = envelope.get("session_id")
-            explicit_legacy_writer = bool(args.writer_thread_id)
-            attached = _attachment(args.mei_root, args.repo_root)
-            attached_writer = bool(attached and attached.get("context_id") == context_id and
-                host == _host_for_home(args.mei_root, actual_home) and
-                attached.get("writer") == {"host": host, "session_id": session})
-            is_writer = (attached_writer or (not attached and explicit_legacy_writer)) and home_matches and isinstance(session, str) and bool(session) and (
-                not args.writer_thread_id or session == args.writer_thread_id
-            )
-            if not context_id:
-                # No selected context: nothing to gate or record. Never create one from a hook.
-                wire = {"continue": True, "suppressOutput": True} if event == "UserPromptSubmit" else {
-                    "continue": True, "systemMessage": "Mei continuity: not_attached; no selected context. "
-                    "Compaction is allowed, but no handoff was saved. Use the explicit project attach entrypoint."}
-                _emit(args, envelope, host, wire)
-                return 0
-            if not is_writer:
-                if event == "UserPromptSubmit":
-                    _emit(args, envelope, host, {"continue": True, "suppressOutput": True})
-                    return 0  # A readback witness must not change bookkeeping.
-                state = read_context(args.repo_root, context_id, host=host, mei_root=args.mei_root)
-                allow = automatic or state["status"] in {"clean", "completed", "retired"}
-                wire = {"continue": allow, "systemMessage": "Mei continuity (read-only witness): " + json.dumps({"status": state["status"], "allow": allow})}
-                if not allow:
-                    wire["stopReason"] = "Explicitly sync the selected Mei context before manual compact."
-                _emit(args, envelope, host, wire)
-                return 0
+            failure_reason = "record_failed"
             if __package__:
                 # Existing writer modules use direct-script imports.
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -666,35 +591,50 @@ def main(argv: list[str] | None = None) -> int:
 
             lifecycle = "user_prompt_submit" if event == "UserPromptSubmit" else {
                 "manual": "precompact_manual", "auto": "precompact_auto",
-            }.get(envelope.get("trigger"), "precompact_unknown")
+            }.get(trigger, "precompact_unknown")
             result = handle_lifecycle_event(
                 args.repo_root, context_id, lifecycle, mei_root=args.mei_root,
                 writer_session_id=f"{host}-{session}"[:128],
             )
-            wire = {"continue": result["allow"], "systemMessage": "Mei continuity: " + json.dumps(result, ensure_ascii=False)}
-            if not result["allow"]:
-                wire["stopReason"] = "Explicitly sync the selected Mei context before manual compact."
-    except (ContinuityError, OSError, ValueError, KeyError, TypeError) as exc:
-        # Do not echo unvalidated input or record contents into host diagnostics.
-        message = "Mei continuity unavailable; inspect the selected pair."
-        if startup:
-            message += (" Before the next task action, inspect continuity read-only. Do not resume task mutations "
-                        "from an unverified handoff, automatically reconcile or change permissions; report an unresolved blocker once.")
-        wire = {"continue": automatic or startup or event in {"UserPromptSubmit", STOP_EVENT}, "systemMessage": message}
+            reason = result.get("reason", "adapter_returned")
+            allow = not manual_compact or result["allow"]
+            details = {key: details[key] for key in ("repo_id", "context_id") if key in details} | {
+                key: result[key] for key in ("recorded", "status", "generation", "synced_generation") if key in result
+            }
+            wire["continue"] = allow
+            if reason in {"lock_timeout", "record_failed"}:
+                outcome = "adapter_failure"
+                if allow:
+                    wire["systemMessage"] = "Mei could not record this lifecycle event."
+        if not wire["continue"]:
+            wire["stopReason"] = _MANUAL_COMPACT_GATE
+        if reason == "not_attached":
+            outcome = "not_attached"
+        elif wire.get("suppressOutput"):
+            outcome = "skipped"
+        _emit(args, envelope, host, wire, reason=reason, outcome=outcome, details=details)
+    except (ContinuityError, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        # Unknown or rejected input cannot safely identify a manual gate.
+        # Keep the prompt/automatic event moving, never echo raw input or errors.
+        wire = {"continue": not manual_compact}
+        message = f"Mei continuity unavailable: {failure_reason}."
+        if manual_compact:
+            wire["stopReason"] = f"{_MANUAL_COMPACT_GATE} {message}"
+        else:
+            wire["systemMessage"] = message
         if event == "SessionStart":
-            wire["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": json.dumps({
-                "status": "context_unavailable",
+            context = {
+                "status": "context_unavailable", "reason": failure_reason,
                 "continuity_check": _continuity_check(None, event=event, checkpoint_allowed=False, source=envelope.get("source")),
-            })}
-        _emit(args, envelope, host, wire, error=exc)
-        # Keep the response parseable by the native host. Automatic failures
-        # remain fail-open; manual failures stop through continue:false.
-        return 0
-    _emit(args, envelope, host, wire)
-    # A valid hook response is controlled by its JSON envelope. In particular,
-    # PreCompact uses continue:false to stop compaction; a non-zero exit causes
-    # the native host to discard that control response and report hook failure.
+            }
+            if failure_reason == "context_unavailable" and _injection_enabled(args.mei_root):
+                context["memory"] = {"status": "on_demand", "entrypoint": "mei-memory"}
+            wire.update(_startup_wire(context))
+        _emit(args, envelope, host, wire, reason=failure_reason, details={"recorded": False}, error=exc)
+    # A valid native response is controlled by JSON; non-zero exit would discard
+    # an intentional manual-compact continue:false gate.
     return 0
+
 
 
 if __name__ == "__main__":

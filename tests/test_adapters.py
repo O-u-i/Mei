@@ -30,6 +30,11 @@ class TestHostEvents(unittest.TestCase):
         root.mkdir(parents=True)
         return ContinuityFixture(root)
 
+    def enable_receipts(self, fixture):
+        (fixture.mei / "local").mkdir(exist_ok=True)
+        (fixture.mei / "local/paths.toml").write_text("[host]\nevent_diagnostics = true\n", encoding="utf-8")
+        return fixture.mei / f"local/hook-events/{fixture.repo_id}/tui"
+
     def host_event(self, fixture, event, *, selected_home=None, observed_home=None, profile="mei-maintainer", **metadata):
         envelope = dict(
             cwd=str(fixture.repo), session_id="selected-tui", hook_event_name=event,
@@ -52,7 +57,7 @@ class TestHostEvents(unittest.TestCase):
             command, input=json.dumps(envelope), capture_output=True, text=True, encoding="utf-8", timeout=20, env=env,
         )
 
-    def test_native_startup_returns_selected_semantic_context_without_a_prompted_read_or_write(self):
+    def test_native_startup_returns_bounded_readback_route_without_task_or_memory_text(self):
         from continuity_adapters import read_tui_context
 
         fixture = self.make_fixture()
@@ -63,15 +68,45 @@ class TestHostEvents(unittest.TestCase):
         self.assertTrue(wire["continue"])
         self.assertEqual(wire["hookSpecificOutput"]["hookEventName"], "SessionStart")
         recovered = json.loads(wire["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(recovered["project"]["goal"], "Read one shared continuity context.")
-        self.assertEqual(recovered["project"]["next_step"], "Run the selected validation checks.")
+        self.assertNotIn("project", recovered)
+        self.assertNotIn("Read one shared continuity context.", child.stdout)
+        self.assertNotIn("Run the selected validation checks.", child.stdout)
         self.assertEqual(recovered["context_id"], "shared")
         self.assertEqual(recovered["generation"], 0)
+        self.assertEqual(recovered["memory"], {"status": "on_demand", "entrypoint": "mei-memory"})
+        check = recovered["continuity_check"]
+        self.assertEqual(check["expected"]["project_sha256"], before["project_sha256"])
+        self.assertEqual(check["expected"]["index_sha256"], before["index_sha256"])
+        self.assertFalse(check["saved_task_authorized"])
+        self.assertIn("Only if the current request needs this handoff", " ".join(check["instructions"]))
+        self.assertLess(len(wire["hookSpecificOutput"]["additionalContext"].encode()), 3_000)
         self.assertFalse(recovered["permission_report"]["verified"])
         self.assertEqual(recovered["permission_report"]["source"], "hook_process_environment")
         self.assertNotIn("permission_profile", recovered)
         self.assertNotIn("transcript_path", child.stdout)
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
+
+    def test_compact_brief_is_bounded_independently_of_saved_task_and_catalog(self):
+        fixture = self.make_fixture()
+        cp_path = fixture.context_dir / "checkpointer.json"
+        cp = json.loads(cp_path.read_bytes())
+        marker = "PRIVATE-SYNTHETIC-RETENTION-CONTENT"
+        project = dict(fixture.project, decisions=[marker + "中" * 400] * 20)
+        raw = write_json(fixture.context_dir / "project.json", project)
+        self.assertGreater(len(raw), 20_000)
+        cp["project_sha256"] = hashlib.sha256(raw).hexdigest()
+        write_json(cp_path, cp)
+        memory = fixture.mei / "memory" / "markdown"
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("# " + marker * 5_000, encoding="utf-8")
+
+        child = self.host_event(fixture, "SessionStart", source="compact")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        wire = json.loads(child.stdout)
+        context = wire["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn(marker, context)
+        self.assertLess(len(context.encode()), 3_000)
+        self.assertEqual(json.loads(context)["continuity_check"]["status"], "pending_agent_readback")
 
     def test_native_prompt_marks_only_dirty_and_manual_compact_waits_for_explicit_sync(self):
         from continuity_adapters import read_tui_context
@@ -81,6 +116,7 @@ class TestHostEvents(unittest.TestCase):
         before = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         prompt = self.host_event(fixture, "UserPromptSubmit", prompt="Synthetic input must never be retained.")
         self.assertEqual(prompt.returncode, 0, prompt.stderr)
+        self.assertEqual(json.loads(prompt.stdout), {"continue": True})
         dirty = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         self.assertEqual(dirty["status"], "dirty")
         self.assertEqual(dirty["project"], before["project"])
@@ -89,11 +125,13 @@ class TestHostEvents(unittest.TestCase):
         # The native hook protocol consumes a valid JSON control response only
         # when the command exits successfully; continue:false is the gate.
         self.assertEqual(gate.returncode, 0)
-        self.assertFalse(json.loads(gate.stdout)["continue"])
+        self.assertEqual(json.loads(gate.stdout), {
+            "continue": False, "stopReason": "Verify a clean selected Mei context before manual compact.",
+        })
         sync_context(fixture.repo, fixture.context_id, dirty, dirty["project"], writer_session_id="selected-tui", mei_root=fixture.mei)
         clean = self.host_event(fixture, "PreCompact", trigger="manual")
         self.assertEqual(clean.returncode, 0, clean.stderr)
-        self.assertTrue(json.loads(clean.stdout)["continue"])
+        self.assertEqual(json.loads(clean.stdout), {"continue": True})
 
     def test_explicit_legacy_writer_needs_no_named_permission_profile(self):
         from continuity_adapters import read_tui_context
@@ -120,54 +158,54 @@ class TestHostEvents(unittest.TestCase):
         before = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         child = self.host_event(fixture, "PreCompact", trigger="manual", cwd=str(fixture.root))
         self.assertEqual(child.returncode, 0, child.stderr)
-        self.assertFalse(json.loads(child.stdout)["continue"])
+        wire = json.loads(child.stdout)
+        self.assertFalse(wire["continue"])
+        self.assertIn("workspace_mismatch", wire["stopReason"])
+        self.assertNotIn("systemMessage", wire)
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
-    def test_native_compact_records_reconcile_and_restores_it_at_the_post_compact_event(self):
+    def test_native_compact_records_reconcile_without_a_routine_ui_message(self):
         from continuity_adapters import read_tui_context
 
         fixture = self.make_fixture()
+        directory = self.enable_receipts(fixture)
         child = self.host_event(fixture, "PreCompact", trigger="auto")
         self.assertEqual(child.returncode, 0, child.stderr)
-        self.assertTrue(json.loads(child.stdout)["continue"])
+        self.assertEqual(json.loads(child.stdout), {"continue": True})
         debt = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         self.assertEqual(debt["status"], "needs_reconcile")
         restored = self.host_event(fixture, "PostCompact", trigger="auto")
         self.assertEqual(restored.returncode, 0, restored.stderr)
-        self.assertTrue(json.loads(restored.stdout)["continue"])
-        self.assertIn('"status": "needs_reconcile"', json.loads(restored.stdout)["systemMessage"])
-        self.assertIn("Read one shared continuity context.", json.loads(restored.stdout)["systemMessage"])
-        self.assertIn("Run the selected validation checks.", json.loads(restored.stdout)["systemMessage"])
+        self.assertEqual(json.loads(restored.stdout), {"continue": True})
+        receipt = json.loads((directory / "PostCompact.json").read_bytes())
+        self.assertEqual(receipt["status"], "needs_reconcile")
+        self.assertEqual(receipt["generation"], debt["checkpointer"]["generation"])
+        self.assertEqual(receipt["reason"], "compact_observed")
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), debt)
 
-    def test_post_compact_requires_agent_readback_without_claiming_recovery_or_writing(self):
+    def test_post_compact_receipts_do_not_claim_recovery_and_handoff_records_do_not_change(self):
         from continuity_adapters import read_tui_context
 
         for trigger in ("auto", "manual"):
             with self.subTest(trigger=trigger):
                 fixture = self.make_fixture()
+                directory = self.enable_receipts(fixture)
                 if trigger == "auto":
                     self.host_event(fixture, "PreCompact", trigger=trigger)
                 before = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
                 wire = json.loads(self.host_event(fixture, "PostCompact", trigger=trigger).stdout)
-                payload = json.loads(wire["systemMessage"].split(": ", 1)[1])
-                check = payload["continuity_check"]
-                self.assertEqual(check["source_event"], "PostCompact")
-                self.assertEqual(check["status"], "pending_agent_readback")
-                self.assertFalse(check["recovery_verified"])
-                self.assertFalse(check["latest_progress_verified"])
-                self.assertFalse(check["saved_task_authorized"])
-                self.assertEqual(check["default_action"], "read_only_check")
-                self.assertTrue(check["handoff_integrity"])
-                self.assertEqual(check["expected"]["project_sha256"], before["project_sha256"])
-                self.assertEqual(check["expected"]["synced_generation"], before["checkpointer"]["synced_generation"])
-                instructions = " ".join(check["instructions"])
-                self.assertIn("Before the next task action", instructions)
-                self.assertIn("read-only", instructions)
-                self.assertIn("Do not wait for a user verification prompt", instructions)
-                self.assertIn("Do not automatically reconcile", instructions)
-                self.assertNotIn("decision", wire)
-                self.assertNotIn("must-not-read", wire["systemMessage"])
+                self.assertEqual(wire, {"continue": True})
+                receipt = json.loads((directory / "PostCompact.json").read_bytes())
+                self.assertFalse(receipt["save_requested"])
+                self.assertFalse(receipt["native_event_verified"])
+                self.assertNotIn("recovery_verified", receipt)
+                self.assertNotIn("latest_progress_verified", receipt)
+                self.assertEqual(receipt["reason"], "compact_observed")
+                self.assertEqual(receipt["trigger"], trigger)
+                self.assertEqual(receipt["status"], before["status"])
+                self.assertEqual(receipt["synced_generation"], before["checkpointer"]["synced_generation"])
+                for key in ("project_sha256", "continuity_check", "transcript_path"):
+                    self.assertNotIn(key, receipt)
                 self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
     def test_startup_requests_stage_checkpoints_only_from_the_attached_writer(self):
@@ -183,8 +221,8 @@ class TestHostEvents(unittest.TestCase):
         observer = json.loads(self.host_event(fixture, "SessionStart").stdout)
         observer = json.loads(observer["hookSpecificOutput"]["additionalContext"])["continuity_check"]
         self.assertFalse(observer["checkpoint_allowed"])
-        self.assertIn("Do not save or take over", " ".join(observer["instructions"]))
-        self.assertIn("before substantial work", " ".join(observer["instructions"]))
+        self.assertIn("Only current user intent authorizes resuming", " ".join(observer["instructions"]))
+        self.assertNotIn("save reviewed milestones", " ".join(observer["instructions"]))
         from continuity_adapters import main
         envelope = {"cwd": str(fixture.repo), "session_id": "selected-tui", "hook_event_name": "SessionStart"}
         stdout = io.StringIO()
@@ -195,24 +233,74 @@ class TestHostEvents(unittest.TestCase):
             self.assertEqual(main(["--repo-root", str(fixture.repo), "--mei-root", str(fixture.mei), "--host", "gui2"]), 0)
         writer = json.loads(json.loads(stdout.getvalue())["hookSpecificOutput"]["additionalContext"])["continuity_check"]
         self.assertTrue(writer["checkpoint_allowed"])
-        self.assertIn("After a meaningful task milestone", " ".join(writer["instructions"]))
-        self.assertIn("handoff_saved", " ".join(writer["instructions"]))
-        self.assertNotIn("before substantial work", " ".join(writer["instructions"]))
+        self.assertEqual(writer["required_action"], "save_and_read_back")
+        self.assertIn("If authorized, save reviewed milestones", " ".join(writer["instructions"]))
+
+        cp_path = fixture.context_dir / "checkpointer.json"
+        cp = json.loads(cp_path.read_bytes())
+        raw = write_json(fixture.context_dir / "project.json", dict(
+            fixture.project, stable_refs=[{"kind": "file", "value": "private-missing.md"}],
+        ))
+        cp["project_sha256"] = hashlib.sha256(raw).hexdigest()
+        write_json(cp_path, cp)
+        envelope["source"] = "compact"
+        with patch("continuity_adapters._host_for_home", return_value="gui2"), \
+                patch.dict(os.environ, CODEX_HOME=str(home)), \
+                patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), \
+                redirect_stdout(io.StringIO()) as stale_stdout:
+            self.assertEqual(main(["--repo-root", str(fixture.repo), "--mei-root", str(fixture.mei), "--host", "gui2"]), 0)
+        self.assertNotIn("private-missing.md", stale_stdout.getvalue())
+        stale_wire = json.loads(stale_stdout.getvalue())
+        stale = json.loads(stale_wire["hookSpecificOutput"]["additionalContext"])["continuity_check"]
+        self.assertEqual(stale["status"], "blocked")
+        self.assertEqual(stale["recovery_action"], "repair_stable_refs_and_reread")
+        self.assertFalse(stale["checkpoint_allowed"])
+        self.assertFalse(stale["recovery_verified"])
 
     def test_post_compact_invalid_or_ambiguous_context_does_not_suggest_resume(self):
         fixture = self.make_fixture()
-        with patch("continuity_adapters.select_context", return_value={
-                "status": "context_ambiguous", "candidates": ["one", "two"]}):
+        with patch("continuity_adapters._context_selection", return_value=({
+                "status": "context_ambiguous", "candidates": ["one", "two"]}, None, None)):
             from continuity_adapters import main
             envelope = {"cwd": str(fixture.repo), "session_id": "any", "hook_event_name": "PostCompact"}
             stdout = io.StringIO()
             with patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), redirect_stdout(stdout):
                 self.assertEqual(main(["--mei-root", str(fixture.mei)]), 0)
-        check = json.loads(json.loads(stdout.getvalue())["systemMessage"].split(": ", 1)[1])["continuity_check"]
-        self.assertEqual(check["status"], "blocked")
-        self.assertFalse(check["checkpoint_allowed"])
-        self.assertFalse(check["recovery_verified"])
-        self.assertIn("Do not resume task mutations", " ".join(check["instructions"]))
+        wire = json.loads(stdout.getvalue())
+        self.assertEqual(wire, {
+            "continue": True, "systemMessage": "Multiple Mei contexts match; select one before using saved work.",
+        })
+
+    def test_post_compact_warns_about_unusable_handoffs_without_leaking_details(self):
+        from continuity_adapters import read_tui_context
+
+        for issue in ("integrity", "conflict", "stale"):
+            with self.subTest(issue=issue):
+                fixture = self.make_fixture()
+                cp_path = fixture.context_dir / "checkpointer.json"
+                if issue == "integrity":
+                    write_json(fixture.context_dir / "project.json",
+                               dict(fixture.project, next_step="Private changed value."))
+                else:
+                    cp = json.loads(cp_path.read_bytes())
+                    if issue == "conflict":
+                        cp.update(dirty=True, needs_reconcile=True, last_conflict={
+                            "expected_generation": 0, "observed_generation": 1, "required_action": "reconcile",
+                        })
+                    else:
+                        raw = write_json(fixture.context_dir / "project.json", dict(
+                            fixture.project, stable_refs=[{"kind": "file", "value": "private-missing.md"}],
+                        ))
+                        cp["project_sha256"] = hashlib.sha256(raw).hexdigest()
+                    write_json(cp_path, cp)
+                before = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
+                self.assertEqual(before["status"], "needs_reconcile" if issue == "integrity" else issue)
+                child = self.host_event(fixture, "PostCompact", trigger="auto")
+                self.assertEqual(child.returncode, 0, child.stderr)
+                self.assertEqual(json.loads(child.stdout), {
+                    "continue": True, "systemMessage": "Mei handoff needs a read-only check before resuming saved work.",
+                })
+                self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
     def test_recovery_check_never_turns_invalid_or_recovery_state_into_checkpoint_permission(self):
         from continuity_adapters import _continuity_check, read_tui_context
@@ -256,6 +344,9 @@ class TestHostEvents(unittest.TestCase):
         self.assertEqual(check["default_action"], "read_only_check")
         self.assertEqual(check["expected"]["project_sha256"], before["project_sha256"])
         self.assertGreater(check["expected"]["generation"], check["expected"]["synced_generation"])
+        self.assertIn("Before the next task action", " ".join(check["instructions"]))
+        self.assertIn("Do not replay uncertain external actions", " ".join(check["instructions"]))
+        self.assertNotIn("project", payload)
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
     def test_startup_failure_still_supplies_model_visible_recovery_guard(self):
@@ -279,39 +370,46 @@ class TestHostEvents(unittest.TestCase):
         # the turn and suppresses the requested supplemental save).
         self.assertTrue(first_wire["continue"])
         self.assertEqual(first_wire["decision"], "block")
-        self.assertIn("Save the current handoff", first_wire["reason"])
-        self.assertNotIn("meiStopCheck", first_wire)
+        self.assertIn("If the current task authorizes a checkpoint, save the current handoff", first_wire["reason"])
+        self.assertIn(f"repo={fixture.repo_id} context={fixture.context_id}", first_wire["reason"])
+        self.assertIn("using a fresh snapshot", first_wire["reason"])
+        self.assertIn("read back independently", first_wire["reason"])
+        self.assertEqual(set(first_wire), {"continue", "decision", "reason"})
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
         second = self.host_event(fixture, "Stop", stop_hook_active=True)
-        self.assertTrue(json.loads(second.stdout)["continue"])
-        self.assertNotIn("decision", json.loads(second.stdout))
-        self.assertNotIn("must-not-read", second.stdout)
+        self.assertEqual(json.loads(second.stdout), {"continue": True})
 
     def test_stop_does_not_request_foreign_or_recovery_saves(self):
         from continuity_adapters import read_tui_context
 
         fixture = self.make_fixture()
+        directory = self.enable_receipts(fixture)
+        clean = self.host_event(fixture, "Stop")
+        self.assertEqual(json.loads(clean.stdout), {"continue": True})
+        stop_path = directory / "Stop.json"
+        self.assertEqual(json.loads(stop_path.read_bytes())["reason"], "no_save_required")
         self.host_event(fixture, "UserPromptSubmit")
         foreign = json.loads(self.host_event(fixture, "Stop", session_id="other-session").stdout)
-        self.assertNotIn("decision", foreign)
-        self.assertIn("another_writer", foreign["systemMessage"])
+        self.assertEqual(foreign, {"continue": True})
+        self.assertEqual(json.loads(stop_path.read_bytes())["reason"], "another_writer")
         self.host_event(fixture, "PreCompact", trigger="auto")
         before = read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei)
         recovery = json.loads(self.host_event(fixture, "Stop").stdout)
-        self.assertNotIn("decision", recovery)
-        self.assertIn("explicit_recovery_required", recovery["systemMessage"])
+        self.assertEqual(recovery, {"continue": True})
+        self.assertEqual(json.loads(stop_path.read_bytes())["reason"], "explicit_recovery_required")
         self.assertEqual(read_tui_context(fixture.repo, fixture.context_id, mei_root=fixture.mei), before)
 
     def test_opt_in_receipts_exclude_private_input_and_record_failures(self):
         fixture = self.make_fixture()
-        (fixture.mei / "local").mkdir()
-        (fixture.mei / "local/paths.toml").write_text("[host]\nevent_diagnostics = true\n", encoding="utf-8")
+        directory = self.enable_receipts(fixture)
         self.host_event(fixture, "PreCompact", trigger="auto", prompt="PRIVATE INPUT")
-        path = fixture.mei / f"local/hook-events/{fixture.repo_id}/tui/PreCompact.json"
+        path = directory / "PreCompact.json"
         receipt = json.loads(path.read_text())
         self.assertEqual(receipt["stage"], "finished")
         self.assertEqual(receipt["trigger"], "auto")
         self.assertFalse(receipt["native_event_verified"])
+        self.assertEqual(receipt["reason"], "reconcile_debt_recorded")
+        self.assertTrue(receipt["recorded"])
         self.assertNotIn("PRIVATE INPUT", path.read_text())
         self.assertNotIn("must-not-read", path.read_text())
         self.host_event(fixture, "Stop", stop_hook_active=True)
@@ -323,6 +421,13 @@ class TestHostEvents(unittest.TestCase):
             self.assertEqual(json.loads(receipt.read_text())["source"],
                              "compact" if source == "compact" else "unspecified")
             self.assertNotIn("PRIVATE INPUT", receipt.read_text())
+        failure = self.host_event(fixture, "UserPromptSubmit", cwd=str(fixture.root), prompt="PRIVATE INPUT")
+        self.assertTrue(json.loads(failure.stdout)["continue"])
+        failed = json.loads(path.with_name("UserPromptSubmit.json").read_text())
+        self.assertEqual(failed["outcome"], "adapter_failure")
+        self.assertEqual(failed["reason"], "workspace_mismatch")
+        self.assertFalse(failed["recorded"])
+        self.assertNotIn("PRIVATE INPUT", json.dumps(failed))
 
     def test_readback_witness_cannot_write_the_selected_writers_bookkeeping(self):
         from continuity_adapters import read_tui_context
@@ -385,7 +490,9 @@ class TestLifecycleDiagnostics(unittest.TestCase):
                 wire, writer, _ = self.invoke(
                     ContinuityError("PRIVATE-SYNTHETIC-MARKER"), event=event, trigger=trigger, raises=True)
                 self.assertEqual(wire["continue"], allow)
-                self.assertIn("Mei continuity unavailable", wire["systemMessage"])
+                key = "systemMessage" if allow else "stopReason"
+                self.assertIn("Mei continuity unavailable", wire[key])
+                self.assertEqual(set(wire), {"continue", key})
                 writer.assert_called_once()
 
     def test_direct_writer_receives_only_lifecycle_metadata(self):
@@ -393,6 +500,58 @@ class TestLifecycleDiagnostics(unittest.TestCase):
         self.assertTrue(wire["continue"])
         self.assertNotIn(secret, repr(writer.call_args))
         self.assertEqual(writer.call_args.kwargs["writer_session_id"], "gui1-fixture-session")
+
+    def test_prompt_bookkeeping_failure_keeps_prompt_open_even_if_writer_requests_stop(self):
+        wire, _, _ = self.invoke({"allow": False, "recorded": False, "reason": "lock_timeout"},
+                                 event="UserPromptSubmit")
+        self.assertEqual(wire, {"continue": True, "systemMessage": "Mei could not record this lifecycle event."})
+
+    def test_receipt_failure_renders_once_without_changing_protocol_decisions(self):
+        from continuity_adapters import _emit, _startup_wire
+
+        with fixture_root() as root:
+            fixture = ContinuityFixture(root)
+            (fixture.mei / "local").mkdir()
+            (fixture.mei / "local/paths.toml").write_text("[host]\nevent_diagnostics = true\n", encoding="utf-8")
+            args = SimpleNamespace(repo_root=fixture.repo, mei_root=fixture.mei, context_id=fixture.context_id)
+            warning = "Mei lifecycle receipt unavailable."
+            cases = (
+                ("PostCompact", {"continue": True}, {"continue": True, "systemMessage": warning}),
+                ("PreCompact", {"continue": False, "stopReason": "Manual gate."},
+                 {"continue": False, "stopReason": f"Manual gate. {warning}"}),
+                ("Stop", {"continue": True, "decision": "block", "reason": "Current writer."},
+                 {"continue": True, "decision": "block", "reason": f"Current writer. {warning}"}),
+                ("UserPromptSubmit", {"continue": True, "suppressOutput": True},
+                 {"continue": True, "suppressOutput": True}),
+                ("SessionStart", _startup_wire({"status": "clean"}),
+                 _startup_wire({"status": "clean", "event_diagnostics": "unavailable:PermissionError"})),
+            )
+            for event, wire, expected in cases:
+                with self.subTest(event=event), redirect_stdout(io.StringIO()) as stdout, \
+                        patch("checkpoint_continuity._replace_record", side_effect=PermissionError("PRIVATE-MARKER")):
+                    _emit(args, {"hook_event_name": event}, "tui", wire)
+                    self.assertEqual(json.loads(stdout.getvalue()), expected)
+                    self.assertNotIn("PRIVATE-MARKER", stdout.getvalue())
+
+    def test_invalid_or_oversize_hook_envelope_never_creates_a_manual_gate(self):
+        from continuity_adapters import HOOK_INPUT_LIMIT, main
+        with fixture_root() as root:
+            fixture = ContinuityFixture(root)
+            oversized = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "z" * HOOK_INPUT_LIMIT}).encode()
+            for raw, reason in ((oversized, "input_over_cap"), (b'["not-an-object"]', "invalid_envelope"),
+                                (b'{"hook_event_name":', "invalid_envelope"),
+                                (b'{"hook_event_name":[]}', "unsupported_event")):
+                with self.subTest(reason=reason), redirect_stdout(io.StringIO()) as stdout, \
+                        patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+                        patch("continuity_adapters._context_selection") as select:
+                    self.assertEqual(main(["--mei-root", str(fixture.mei), "--host", "tui"]), 0)
+                    wire = json.loads(stdout.getvalue())
+                    self.assertTrue(wire["continue"])
+                    self.assertNotIn("stopReason", wire)
+                    self.assertIn(reason, wire["systemMessage"])
+                    self.assertLess(len(stdout.getvalue().encode()), 500)
+                    select.assert_not_called()
+            self.assertFalse((fixture.mei / "local" / "hook-events").exists())
 
 
 class TestAdapters(unittest.TestCase):
@@ -532,16 +691,16 @@ class TestSharedHomes(unittest.TestCase):
         self.assertEqual(child.returncode, 0, child.stderr)
         return json.loads(child.stdout)
 
-    def test_every_home_reads_the_same_context_and_memory_without_a_context_flag(self):
+    def test_every_home_gets_the_same_readback_anchor_without_catalog_text(self):
         fixture = self.make_fixture()
         seen = []
         for home in ("gui-home", "tui-gpt-home", "tui-claude-home"):
             wire = self.run_hook(fixture, "SessionStart", home=fixture.root / home, source="startup")
             payload = json.loads(wire["hookSpecificOutput"]["additionalContext"])
             self.assertEqual(payload["context_id"], "shared")
-            self.assertEqual(payload["memory"]["status"], "ok")
-            self.assertIn("Shared base memory marker.", payload["memory"]["text"])
-            seen.append((payload["project_sha256"], payload["memory"]["index_sha256"]))
+            self.assertEqual(payload["memory"], {"status": "on_demand", "entrypoint": "mei-memory"})
+            self.assertNotIn("Shared base memory marker.", json.dumps(wire))
+            seen.append((payload["project_sha256"], payload["index_sha256"]))
         self.assertEqual(len(set(seen)), 1)
 
     def test_missing_context_is_reported_and_never_created(self):
@@ -555,7 +714,7 @@ class TestSharedHomes(unittest.TestCase):
         self.assertFalse(payload["continuity_check"]["checkpoint_allowed"])
         self.assertFalse(payload["continuity_check"]["recovery_verified"])
         self.assertIn("without requiring Mei enrollment", " ".join(payload["continuity_check"]["instructions"]))
-        self.assertIn("Shared base memory marker.", payload["memory"]["text"])
+        self.assertEqual(payload["memory"]["status"], "on_demand")
         self.assertFalse((fixture.mei / "memory" / "continuity" / fixture.repo_id / "new").exists())
 
     def test_other_home_witness_cannot_write_but_still_gates_manual_compact(self):
@@ -590,24 +749,24 @@ class TestSharedHomes(unittest.TestCase):
         self.assertNotIn("memory", payload)
         self.assertEqual(payload["context_id"], "shared")
 
-    def test_broken_index_fails_open_and_does_not_hide_shared_memory(self):
+    def test_broken_index_fails_open_and_keeps_only_the_on_demand_memory_route(self):
         fixture = self.make_fixture()
         (fixture.mei / "registry/continuity.yaml").write_text("entries: wrong\n", encoding="utf-8")
         wire = self.run_hook(fixture, "SessionStart", home=fixture.root / "gui-home")
         self.assertTrue(wire["continue"])
         payload = json.loads(wire["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(payload["status"], "context_invalid")
-        self.assertEqual(payload["memory"]["status"], "ok")
+        self.assertEqual(payload["status"], "context_unavailable")
+        self.assertEqual(payload["continuity_check"]["status"], "blocked")
+        self.assertEqual(payload["memory"]["status"], "on_demand")
 
-    def test_configured_memory_root_is_used_instead_of_hardcoded_default(self):
+    def test_explicit_diagnosis_honors_configured_memory_root(self):
         fixture = self.make_fixture()
         personal = fixture.mei / "memory/markdown/personal"
         personal.mkdir()
         (personal / "MEMORY.md").write_text("# Configured root marker\n", encoding="utf-8")
         (fixture.mei / "local").mkdir()
         (fixture.mei / "local/paths.toml").write_text(f"[paths]\nmemory_root = '{personal}'\n", encoding="utf-8")
-        wire = self.run_hook(fixture, "SessionStart", home=fixture.root / "gui-home")
-        payload = json.loads(wire["hookSpecificOutput"]["additionalContext"])
+        payload = self.run_hook(fixture, "SessionStart", home=fixture.root / "gui-home", extra=["--diagnose"])
         self.assertEqual(payload["memory"]["root"], str(personal.resolve()))
         self.assertIn("Configured root marker", payload["memory"]["text"])
 
@@ -618,11 +777,8 @@ class TestSharedHomes(unittest.TestCase):
             f"[paths]\nobsidian_vault = '{fixture.root / 'external-vault'}'\n"
             "[host]\nobsidian_projection_profile = 'mei-obsidian-projection'\n", encoding="utf-8")
         wire = self.run_hook(fixture, "PostCompact", home=fixture.root / "gui-home", trigger="auto")
-        self.assertTrue(wire["continue"])
-        payload = json.loads(wire["systemMessage"].split(": ", 1)[1])
-        self.assertEqual(payload["context_id"], "shared")
-        self.assertEqual(payload["memory"]["status"], "ok")
-        self.assertEqual(payload["obsidian"]["status"], "manual_sync_required")
+        self.assertEqual(wire, {"continue": True})
+        self.assertFalse((fixture.root / "external-vault").exists())
 
     def test_direct_root_post_compact_needs_no_projection_sandbox_or_note_copy(self):
         fixture = self.make_fixture()
@@ -633,8 +789,18 @@ class TestSharedHomes(unittest.TestCase):
             "obsidian_memory_dir = ''\n[host]\nobsidian_projection_profile = 'mei-obsidian-projection'\n", encoding="utf-8")
         before = {path: path.read_bytes() for path in memory.rglob("*") if path.is_file()}
         wire = self.run_hook(fixture, "PostCompact", home=fixture.root / "gui-home", trigger="auto")
-        payload = json.loads(wire["systemMessage"].split(": ", 1)[1])
-        self.assertEqual(payload["obsidian"]["status"], "synced", payload)
-        self.assertTrue(payload["obsidian"]["direct_root"])
+        self.assertEqual(wire, {"continue": True})
         self.assertEqual({path: path.read_bytes() for path in memory.rglob("*") if path.is_file()}, before)
         self.assertFalse((memory / "views").exists())
+
+    def test_hooks_do_not_read_canonical_memory_or_load_selected_snapshot_twice(self):
+        from continuity_adapters import load_context, main
+        fixture = self.make_fixture()
+        for event in ("SessionStart", "PostCompact"):
+            envelope = {"hook_event_name": event, "cwd": str(fixture.repo), "session_id": "any-thread"}
+            with self.subTest(event=event), redirect_stdout(io.StringIO()), \
+                    patch("continuity_adapters.sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(envelope).encode()))), \
+                    patch("continuity_adapters.load_context", wraps=load_context) as read, \
+                    patch("continuity_adapters._memory_digest", side_effect=AssertionError("unexpected vault read")):
+                self.assertEqual(main(["--mei-root", str(fixture.mei)]), 0)
+                read.assert_called_once()

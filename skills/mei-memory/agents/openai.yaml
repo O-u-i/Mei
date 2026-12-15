@@ -1,6 +1,6 @@
 interface:
   display_name: "Mei Memory"
-  short_description: "Draft and review scoped Mei memory"
-  default_prompt: "Use $mei-memory to prepare and preview one Mei memory proposal."
+  short_description: "Find scoped Mei memory or review a named proposal"
+  default_prompt: "Use $mei-memory to find relevant reviewed memory for this worktree without modifying it."
 policy:
   allow_implicit_invocation: true

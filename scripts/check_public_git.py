@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 from pathlib import Path
 
+from check_continuity import ContinuityError, _assert_no_reparse
 from sync_skills import public_skill_paths, validate_sources
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,10 +15,12 @@ PUBLIC_FILES = frozenset(
     {
         ".codex/config.example.toml",
         ".gitignore",
+        "README.zh.md",
         "README.md",
         "VERSION",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
+        "docs/architecture/mei-continuity-handoff.html",
         "docs/architecture/memory-read.architecture.json",
         "docs/architecture/memory-read.html",
         "docs/architecture/memory-read.svg",
@@ -29,6 +31,7 @@ PUBLIC_FILES = frozenset(
         "docs/architecture/memory-v2.workflow.html",
         "docs/architecture/memory-v2.workflow.svg",
         "evals/cases/synthetic-task.json",
+        "evals/cases/context-recall.json",
         "local/paths.example.toml",
         "policies/memory-policy.md",
         "policies/permissions-policy.md",
@@ -66,8 +69,10 @@ PUBLIC_FILES = frozenset(
         "scripts/migrate_memory.py",
         "scripts/relations.py",
         "scripts/memory.py",
+        "scripts/memory_recall.py",
         "scripts/light_architecture.mjs",
         "scripts/review_proposals.py",
+        "scripts/review_queue.py",
         "scripts/continuity_handoff.py",
         "scripts/mei.py",
         "scripts/init_local.py",
@@ -83,52 +88,89 @@ PUBLIC_FILES = frozenset(
         "tests/test_sync_continuity.py",
         "tests/test_complete_continuity.py",
         "tests/test_memory_markdown.py",
+        "tests/test_memory_recall.py",
         "tests/test_obsidian.py",
         "tests/test_migrate_codex_memory.py",
         "tests/test_review_proposals.py",
+        "tests/test_review_queue.py",
         "tests/test_v2_memory.py",
         "tests/test_continuity_handoff.py",
         "tests/test_mei.py",
         "tests/test_sync_skills.py",
     }
 )
-SKELETON_PATH = re.compile(r"^(?:memory|skills|trajectories|evals|logs)/(?:[^/]+/)*\.gitkeep$")
+# An empty file can still reveal the private project or episode in its path.
+SKELETON_FILES = frozenset(
+    f"{folder}/.gitkeep"
+    for folder in (
+        "evals/cases", "evals/datasets", "evals/reports", "logs",
+        "memory/archive", "memory/candidates", "memory/canonical/domain",
+        "memory/canonical/preferences", "memory/canonical/procedural",
+        "memory/canonical/profile", "memory/episodic", "skills/archive", "skills/candidates",
+        "trajectories/archive", "trajectories/inbox", "trajectories/normalized",
+        "trajectories/processed", "trajectories/rejected",
+    )
+)
 
 
 def public_path(path: str) -> bool:
-    return path in PUBLIC_FILES or path in public_skill_paths(ROOT) or SKELETON_PATH.fullmatch(path) is not None
+    return path in PUBLIC_FILES or path in SKELETON_FILES or path in public_skill_paths(ROOT)
 
 
-def git_paths(*args: str) -> set[str]:
-    result = subprocess.run(
-        ["git", "ls-files", "-z", *args],
+def _git(*args: str, stdin: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["git", *args],
         cwd=ROOT,
+        input=stdin,
         capture_output=True,
         check=True,
-    )
-    return {item.decode("utf-8") for item in result.stdout.split(b"\0") if item}
+    ).stdout
+
+
+def _git_records(*args: str):
+    return (item.decode("utf-8") for item in _git("ls-files", "-z", *args).split(b"\0") if item)
+
+
+def _index_entries():
+    for entry in _git_records("--stage"):
+        metadata, path = entry.split("\t", 1)
+        mode, blob, stage = metadata.split()
+        yield path, mode, blob, stage
 
 
 def main() -> int:
     try:
         validate_sources(ROOT)
-        tracked = git_paths("--cached")
-        visible_untracked = git_paths("--others", "--exclude-standard")
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        index = list(_index_entries())
+        tracked = {path for path, _, _, _ in index}
+        visible_untracked = set(_git_records("--others", "--exclude-standard"))
+        all_paths = tracked | visible_untracked
+        # Compute the allowlist once, not one manifest parse per placeholder.
+        allowed = PUBLIC_FILES | public_skill_paths(ROOT)
+        placeholders = all_paths & SKELETON_FILES
+        blocked = sorted(all_paths - allowed - placeholders)
+        invalid_modes = {path for path, mode, _, stage in index
+                         if stage != "0" or mode not in {"100644", "100755"}}
+        # An empty worktree file does not prove that the staged blob is empty.
+        # Let the repository's Git choose the SHA-1 or SHA-256 object format.
+        empty_blob = _git("hash-object", "--stdin", stdin=b"").decode("ascii").strip() if placeholders & tracked else None
+        nonempty = {path for path, _, blob, _ in index if path in placeholders and blob != empty_blob}
+        for path in placeholders:
+            candidate = ROOT / path
+            _assert_no_reparse(candidate)
+            if candidate.is_file() and candidate.stat().st_size:
+                nonempty.add(path)
+    except (OSError, ValueError, ContinuityError, subprocess.CalledProcessError) as exc:
         print(f"public Git check failed: {exc}", file=sys.stderr)
         return 1
 
-    blocked = sorted(path for path in tracked | visible_untracked if not public_path(path))
-    nonempty_placeholders = sorted(
-        path
-        for path in tracked | visible_untracked
-        if SKELETON_PATH.fullmatch(path) and (ROOT / path).is_file() and (ROOT / path).stat().st_size
-    )
-    if blocked or nonempty_placeholders:
+    if blocked or invalid_modes or nonempty:
         if blocked:
             print("Paths outside public scaffold:", *blocked, sep="\n- ", file=sys.stderr)
-        if nonempty_placeholders:
-            print("Nonempty folder placeholders:", *nonempty_placeholders, sep="\n- ", file=sys.stderr)
+        if invalid_modes:
+            print("Non-regular or unresolved Git index entries:", *sorted(invalid_modes), sep="\n- ", file=sys.stderr)
+        if nonempty:
+            print("Nonempty folder placeholders (index or worktree):", *sorted(nonempty), sep="\n- ", file=sys.stderr)
         return 1
 
     print(f"public Git paths valid: {len(tracked)} tracked, {len(visible_untracked)} visible untracked")

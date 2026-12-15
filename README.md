@@ -1,9 +1,11 @@
-# Mei v2.0.0
+# Mei v2.1.0
+
+**English** · [![切换至简体中文](https://img.shields.io/badge/Language-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-blue)](README.zh.md)
 
 [![GitHub](https://img.shields.io/badge/GitHub-Repository-181717?logo=github&logoColor=white)](https://github.com/O-u-i/Mei)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](requirements.txt)
-[![Checkout v2.0.0](https://img.shields.io/badge/Checkout-v2.0.0-6f42c1)](VERSION)
+[![Checkout v2.1.0](https://img.shields.io/badge/Checkout-v2.1.0-6f42c1)](VERSION)
 
 [Source on GitHub](https://github.com/O-u-i/Mei) · [Report an issue](https://github.com/O-u-i/Mei/issues)
 
@@ -11,7 +13,9 @@ Mei is local-first, reviewed memory infrastructure for coding agents. It keeps r
 
 **Markdown with YAML frontmatter under `memory/markdown/` is the only runtime canonical source.** The same directory opens directly as an Obsidian vault. Reading, search, proposals, relations, diagnostics and migration do not require Obsidian, a plugin or an online service.
 
-**Status:** v2.0.0 checkout implementation, not a hosted service or a guarantee of lossless compaction. Migration and native host acceptance are installation-specific; repository tests do not establish either. See [VERSION](VERSION), [memory policy](policies/memory-policy.md) and [permissions policy](policies/permissions-policy.md).
+**Status:** v2.1.0 checkout implementation, not a hosted service or a guarantee of lossless compaction. Migration and native host acceptance are installation-specific; repository tests do not establish either. See [VERSION](VERSION), [memory policy](policies/memory-policy.md) and [permissions policy](policies/permissions-policy.md).
+
+[Quick start](#quick-start) · [Recall a note](#read-search-and-diagnose) · [Hand off a task](#context-handoff) · [Review candidates](#curator-worklist) · [Verify an installation](#installed-host-acceptance-is-separate-from-repository-tests)
 
 ## Quick start
 
@@ -33,22 +37,32 @@ The initializer creates an empty canonical vault and missing local configuration
 
 ## What Mei provides
 
-| Capability | v2.0.0 behavior |
+| Capability | v2.1.0 behavior |
 | --- | --- |
 | Canonical memory | `memory/markdown/<category>/<memory_id>.md`; Claim, Evidence and History in the body, identity/scope/provenance/relations/audit metadata in YAML. |
-| Retrieval | Read, search, bounded host digest and relation traversal; active notes without `review_required` only. |
+| Retrieval | Project-scoped shortlist via the installed Skill. A selected read can be bound to the discovered hash; library and relation inspection are explicit. |
 | Generated indexes | `MEMORY.md` and `registry/memory.yaml` are bounded derived views, never sources of facts. |
 | Direct creation | P2/P3 may create reviewed low-risk preferences, project or feedback notes; this is not an upsert API. |
 | Reviewed updates | Existing notes, high-risk categories and relations require proposal, preview, current base hash, explicit approval, approved-content hash, atomic write and audit. |
 | Paired relations | Reciprocal `related` and eight typed inverse relations; proposals bind both endpoint hashes. Partial failures roll back; interrupted transactions require explicit recovery. |
-| Continuity | Shared repo/context identity, fresh snapshots, generations and hashes; save, complete, export and retire are distinct operations. |
-| Obsidian | The vault reads the canonical files directly. Default sync/check creates no `views/` copy or second canonical index. Review cards are inputs, not facts. |
+| Continuity | Hash-qualified startup cue, independent checkpoint readback and explicit writer selection; save, complete, export and retire are distinct operations. |
+| Obsidian | The vault reads canonical files directly. The read-only status card and Curator worklist are review surfaces, not canonical notes. Default sync/check creates no `views/` copy or second index. |
 | Migration | Byte-preserved JSON evidence, in-place Markdown upgrades, manifest and verification reports, repeatable execution and protected single-file rollback. |
 | Technical protocols | Continuity, trajectory, episodic JSON and evaluation fixtures remain separate from ordinary knowledge memory. |
 
 ## Flow
 
-All current diagrams use **Light only, 2048 × 1320**. HTML supports search, focus, relationship tracing and export; SVG is self-contained.
+[Open the v2.1.0 handoff and runtime diagram](docs/architecture/mei-continuity-handoff.html)
+(open the file locally if GitHub shows its source). Follow the current path
+from saving evidence-backed task state to reading it back without inheriting
+write authority. The page also shows how scoped recall and review fit around it.
+
+<details>
+<summary>v2.0.0 architecture archive</summary>
+
+These snapshots do not specify v2.1.0 startup or retrieval. The 2048 × 1320
+Light HTML viewers support search, focus, relationship tracing and export;
+the SVGs are self-contained.
 
 | Diagram | Viewer / static image | Editable source |
 | --- | --- | --- |
@@ -56,9 +70,11 @@ All current diagrams use **Light only, 2048 × 1320**. HTML supports search, foc
 | Shared GUI1/GUI2 reading | [HTML](docs/architecture/memory-read.html) · [SVG](docs/architecture/memory-read.svg) | [Architecture JSON](docs/architecture/memory-read.architecture.json) |
 | Approval and recovery | [HTML](docs/architecture/memory-promotion.html) · [SVG](docs/architecture/memory-promotion.svg) | [Workflow JSON](docs/architecture/memory-promotion.workflow.json) |
 
+</details>
+
 ### Reading and writing are different boundaries
 
-1. Each host resolves the same Mei checkout, validates the selected repo/context, reads the bounded index and opens only relevant active notes. Legacy evidence, proposals, archives and notes awaiting review are not default context.
+1. Each host resolves the same Mei checkout. Startup points to a selected handoff without loading the project body or the vault index. The agent checks that handoff independently, and the installed memory Skill shortlists only notes explicitly mapped to the current project. Legacy evidence, proposals, archives and notes awaiting review are not default context.
 2. P2 may create a new reviewed low-risk note. Knowing an existing note's SHA-256 does not authorize overwriting it.
 3. A proposal binds the suggested content and target base hash. Preview records the diff and unresolved issues. A checkbox expresses approval intent only.
 4. A human requests `apply --confirm --capability P3` for that version. The writer rechecks the target, approved content, paths and privacy, then writes, verifies and records receipt/history.
@@ -78,6 +94,47 @@ All current diagrams use **Light only, 2048 × 1320**. HTML supports search, foc
 | `mei-maintainer` | Optional custom profile for a scoped Mei maintenance or Curator task. | Effective roots depend on the host; proposals, current hashes and approval still govern memory changes. |
 
 Only `mei-maintainer` is a Mei-specific profile. Other modes are host capabilities, not Mei feature switches. Skills do not grant or enforce filesystem permissions. Full Access does not bypass Mei's writer ownership, review or CAS checks. A profile name or environment variable is not evidence of effective isolation.
+
+## Context handoff
+
+Mei hands off task state, not a compressed chat. At a milestone, the enrolled
+writer saves what changed, what was verified, and what still needs checking.
+The receiving session reads back that version independently, checks the actual
+artifacts, and acts only on the user's current request.
+
+### What a handoff stores
+
+Continuity is scoped to one task, identified by `repo_id` + `context_id`.
+It is separate from reusable knowledge in the vault.
+
+| Record | What it carries |
+| --- | --- |
+| `project.json` | Goal, decisions, constraints, blockers, `next_step`, and evidence pointers in `stable_refs`. Record unknown outcomes as unknown. |
+| `checkpointer.json` and the index | Project and index SHA-256 hashes, lifecycle and synced generations, and dirty/reconcile flags. These identify the saved version, not the latest work. |
+| Project attachment | Selected context and enrolled host/session writer. A session can read a handoff without inheriting its writer role. |
+
+### How a handoff runs
+
+1. **Save.** The writer takes a fresh snapshot, saves the reviewed payload through the installed Skill, then runs a separate `check` to verify what landed.
+2. **Signal.** On startup or after compaction, `SessionStart` can send a small cue with the repo/context, hashes, and generations. It does not inject the task body.
+3. **Read back.** The receiver uses `check --selected-only` with the cue's `--expect-*` values. A match verifies record integrity. A file reference that still resolves says nothing about the file's current contents.
+4. **Verify before resuming.** Inspect the current diff, artifacts, and relevant test results. If an external action may already have happened, check its outcome before retrying. Report record integrity, progress coverage, and write eligibility separately. Resume, reconcile, or transfer the writer only when separately authorized and eligible.
+
+The checkpoint can only return saved state. It cannot reconstruct unsaved
+work lost when automatic compaction happens before a checkpoint.
+
+### Scripts and responsibilities
+
+| Entry or script | Responsibility |
+| --- | --- |
+| [`mei-continuity` Skill](skills/mei-continuity/SKILL.md) and [`entry.py`](skills/mei-continuity/scripts/entry.py) | Choose the operation from the current request and dispatch through the installed entrypoint. Inspection is the default. |
+| [`mei.py`](scripts/mei.py) → [`continuity_handoff.py`](scripts/continuity_handoff.py) → [`sync_continuity.py`](scripts/sync_continuity.py) | Save an enrolled handoff. Validate the writer, payload, and references; compare the snapshot generation and both hashes before publishing (compare-and-swap, or CAS). |
+| [`checkpoint_continuity.py`](scripts/checkpoint_continuity.py) | Provides the context lock and atomic replacements for individual files, not a cross-file transaction. |
+| [`check_continuity.py`](scripts/check_continuity.py) | Reads and validates the stored version, compares expected values, and reports reference and recovery status. It cannot verify unsaved progress. |
+| [`continuity_adapters.py`](scripts/continuity_adapters.py) | Adapts host events. `SessionStart` supplies the cue; `Stop` can request one supplemental save from the current writer, but does not author it. |
+
+For enrollment, commands, and recovery cases, see
+[GUI1/GUI2 integration and continuity](#gui1gui2-integration-and-continuity).
 
 ## Start here
 
@@ -110,8 +167,9 @@ are not part of the public packages. See [Skill policy](policies/skill-policy.md
 ```powershell
 python scripts/sync_skills.py status
 python scripts/sync_skills.py sync --all --direction to-local
-# Review the plan; use its actual plan_sha256, not this placeholder.
-python scripts/sync_skills.py sync --all --direction to-local --apply --expect-plan <reviewed-plan-sha256>
+# Set this from the reviewed plan before applying it.
+$PlanSha256 = 'REPLACE_WITH_REVIEWED_PLAN_SHA256'
+python scripts/sync_skills.py sync --all --direction to-local --apply --expect-plan $PlanSha256
 ```
 
 Use `--skill mei-continuity` instead of `--all` for a single package. After a
@@ -133,25 +191,40 @@ only when the current user request asks for it, after fresh readback.
 
 ### Read, search and diagnose
 
-Discovery is description-first: bare `read` returns the bounded index (at most
-16 KiB of text), never the note bodies. `search` returns matching IDs, paths,
-scopes and descriptions; use `read --id` for selected details. YAML
-`description` is an optional single-line retrieval cue (1–240 characters);
-older notes fall back to `scope`. Startup hooks inject this same bounded index,
-not the corpus. Validation/search may inspect files locally; that is distinct
-from returning their content to the model. The internal `read_memory` library
-still supports whole-corpus maintenance, not automatic context injection.
+The installed `mei-memory` Skill searches **the current Git workspace** by
+default. Configure the exact repo ID and reviewed note locators in private
+`[memory.retrieval.projects]`; only explicitly selected preferences/procedures
+can be shared, and only a configured project receives those. See the
+[portable configuration example](local/paths.example.toml). Shortlist results
+report the match, evidence kinds and review status, not the note body. An
+unconfigured project or a query with no match does not fall back to the whole
+personal library. Select an ID and bind the read to the shortlist SHA-256.
+Project retrieval is a data-selection boundary, not OS access control.
+
+Startup injects a small retrieval route, never the vault index or note bodies.
+`MEMORY.md` remains a description-first navigation index for authorized
+personal/vault inspection. The installed entrypoint requires explicit
+`--library` for that mode. Existing direct `memory.py read/search` without
+`--scoped` or `--repo-root` remain compatibility library commands.
 
 ```powershell
-python scripts/memory.py read
-python scripts/memory.py read --id example-note
-python scripts/memory.py search "keyword"
+# In the selected Git project, set $MemoryEntry to the verified installed mei-memory entry.py.
+python $MemoryEntry search "keyword" --limit 3
+# Set $NoteId and $NoteSha256 from one result before reading it.
+python $MemoryEntry read --id $NoteId --expect-sha256 $NoteSha256
+# In the authorized Mei checkout:
 python scripts/memory.py doctor
 python scripts/memory.py relations traverse example-note --depth 2
 python scripts/memory.py relations check
 ```
 
-`memory.py --root` selects the **Markdown root** and defaults to local configuration. Search matches ID, category, scope, source and body. Traversal returns active, retrievable notes only, with depth 1–4 and a 100-node limit. Doctor checks schema, paths/IDs, privacy, index and relations. Check is read-only. Explicit IDs do not bypass archived/pending-review exclusions.
+`memory.py --root` selects the **Markdown root** and defaults to local configuration.
+Scoped retrieval uses only the configured root; `--repo-root`, if provided,
+must match the current Git worktree. Traversal returns active, retrievable
+notes only, with depth 1–4 and a 100-node limit. Doctor checks schema, paths/IDs,
+privacy, relations and navigation drift (including stale descriptions with
+unchanged IDs). It is read-only. Explicit IDs do not bypass archive/review
+exclusions; review deadlines flag rechecking, not erasure.
 
 Advanced `--schema-root` validation can add constraints; it never replaces or weakens the built-in note contract.
 
@@ -204,6 +277,25 @@ New note; not a transcript.
 ```
 
 </details>
+
+### Curator worklist
+
+For an explicitly selected Curator audit, set `$CuratorEntry` to the installed
+`mei-curator` entrypoint. Run from the authorized Mei checkout and substitute
+only records the user named, using their exact declared scope or project:
+
+```powershell
+python $CuratorEntry worklist --scope "example note scope" --note project/example-note.md
+python $CuratorEntry worklist --project "Example project" --trajectory inbox/first-task.json --trajectory archive/second-task.json
+```
+
+The worklist returns evidence pointers for signals such as due review,
+conflicts, possible duplicates and repeated corrections. To check source
+drift, pass `--evidence` with a named supported path relative to Mei; the
+check requires a recorded path and hash and does not follow external links.
+The worklist does not scan chats, create a proposal or write memory.
+An empty list is not proof of freshness. Choose one item for the separate
+proposal, preview and explicit approval flow below.
 
 ### Propose, preview, inspect, apply or reject
 
@@ -321,15 +413,16 @@ External Mei/Skill paths belong in bounded decisions, not `stable_refs.file`.
 The host's permissions apply directly; a denied save stops without fallback.
 An automatic compact Hook cannot synthesize unsaved reasoning. Stop
 requests one supplemental save only from the matching dirty writer, never a
-foreign/recovery context; SessionStart (source=compact) injects the last valid
-handoff as model context. PostCompact reports a UI/event-stream diagnostic,
-not model-visible additionalContext. Mid-turn
-automatic compact before such a save remains a declared limit, not a success.
-SessionStart now injects a `continuity_check` for the same agent (also included
-in the PostCompact diagnostic):
-before its next task action it must read the exact context through the installed
-reader, compare project/index hashes and saved generation, and inspect current
-project evidence before resuming mutations or replaying interrupted effects.
+foreign/recovery context; `SessionStart(source=compact)` injects a compact,
+hash-qualified cue, not the saved project body. `PostCompact` records the event
+and warns only on exceptions; it does not read or maintain the vault. Mid-turn automatic compact
+before a checkpoint remains a declared limit, not a success. The same agent
+uses installed `check --selected-only` before relying on the cue, comparing
+repo/context, project/index hashes and synced generation. A lifecycle
+generation advance is distinct from new saved semantics. For a requested
+resume, inspect actual files, artifacts/tests and interrupted external outcomes
+before acting. A new or forked session does not inherit task authorization, and
+transferring the writer is separate.
 The hook checks saved-record integrity but leaves semantic recovery and
 latest-progress coverage unverified; an injected instruction is not acceptance.
 The matching enrolled writer also receives a milestone checkpoint instruction:
@@ -353,7 +446,8 @@ sandbox cannot enforce split writable roots, no Mei operation has run. Use the
 host's supported permission controls; a Skill cannot grant access or treat a
 permission change as authorization for a save or writer transfer.
 
-`python <Mei>/scripts/mei.py status --repo-root <actual-git-root>` is read-only.
+`python <Mei>/scripts/mei.py status --repo-root <actual-git-root>` is read-only;
+add `--explain` for human-readable integrity, coverage and write eligibility.
 It reports context, writer, source-qualified permission labels and the latest
 metadata-only event receipts per repo/host. Diagnostics use the host's current
 permissions; denied recording is surfaced.
@@ -361,6 +455,8 @@ The one-off `_hook_diagnostics` writer and automatic external Obsidian
 projection worker are retired; historical receipts stay untouched. Direct-root
 vault checks remain read-only; external projections use explicit Obsidian sync.
 Receipts distinguish started/finished, skipped, not-attached and adapter failure;
+typed reasons separate observer, lock timeout, compact observation and Stop
+requests. A technical write or a save request is not a semantic save.
 unobserved means unknown, **not** proof that a native event never fired. No prompt,
 transcript or semantic payload is logged. Native identity/trust and actual GUI
 compact acceptance must be established separately from synthetic events.
@@ -377,13 +473,14 @@ A reusable one-message project request is:
 
 ### Hooks and manual fallback
 
-The shared adapter supports SessionStart, UserPromptSubmit, PreCompact, PostCompact and Stop:
+Routine lifecycle events stay quiet on the hook wire; bounded details remain
+in the status/receipt view. The managed definition still has five events:
 
-- SessionStart supplies bounded memory, the selected task snapshot and an agent recovery check, including source=compact. Ambiguous selection requires a human choice; no context is auto-created.
-- UserPromptSubmit marks dirty state only for the selected writer and never saves the prompt.
-- Manual compact may stop on dirty state. Automatic compact fails open and records reconciliation debt.
-- PostCompact rereads state for UI/event-stream diagnostics; model injection uses SessionStart(source=compact). Direct-root Obsidian operation needs no note projection.
-- Stop may ask the current agent for one supplemental handoff, guarded by `stop_hook_active`. This uses `decision: "block"` with a continuation `reason`, **not** `continue: false`, which ends the turn. It reads no transcript, starts no separate model and does not complete the task.
+- **SessionStart** supplies the recovery cue and any enabled on-demand memory route, not the catalog or task body. Ambiguous selection requires a human choice; no context is auto-created.
+- **UserPromptSubmit** marks the enrolled writer dirty without saving the prompt. If bookkeeping fails, the prompt still goes through with a short diagnostic, not proof that the turn was tracked.
+- **PreCompact** may block an explicitly recognized manual compact on dirty or unverified state with `continue: false` and `stopReason`. Automatic or unknown-source compact does not block; reconciliation debt is recorded when the applicable bookkeeping succeeds.
+- **PostCompact** records the observed event without normal UI chatter or model context. Exceptions such as ambiguous selection, conflict or stale references can surface a short diagnostic. The model cue comes from `SessionStart(source=compact)`.
+- **Stop** can request one supplemental checkpoint from the matching dirty writer through `decision: "block"` and a continuation `reason`, not `continue: false`. The request is guarded by `stop_hook_active` and does not grant permission. Save only when currently authorized, using the exact repo/context, a fresh snapshot and independent readback. Stop reads no transcript, starts no separate model and does not complete the task.
 
 Each host must independently discover and trust the current hook definition. Installing or enabling hooks is not trust; see the [official hook and Stop protocol documentation](https://learn.chatgpt.com/docs/hooks). Never synthesize trust hashes, silently select broader permissions or bypass review. When hooks cannot run, manual reader/save commands remain available.
 
@@ -391,10 +488,30 @@ Each host must independently discover and trust the current hook definition. Ins
 
 Repository validation cannot establish native hook trust, installed Skill semantics, selected filesystem permissions, or a successful interactive launch. Before compact testing:
 
-1. Inspect `/hooks` in **each actual host**. The active definitions must include all five events above, including Stop; avoid duplicate project/user handlers. Historical trust entries do not prove that today's definitions are loaded or trusted.
+1. Inspect **Settings → Hooks** in the actual desktop host or `/hooks` in the CLI. The active definitions must include all five events above, including Stop; avoid duplicate project/user handlers for the same Mei root. Historical trust entries do not prove that today's definitions are loaded or trusted.
 2. Inspect the effective named permissions and roots, not just a profile name or environment variable. The actual `skills_root`, selected context, and host runtime must have the access required by that operation. `--profile` selects a config layer; where supported, `-c default_permissions=mei-maintainer` selects the named maintenance default. A denied home/alias/runtime startup is a failed launch, not permission evidence; do not substitute a fresh home or broader profile to make it pass.
 3. Resolve installed Skills through the active local registry and verify both frontmatter identity and instructions. JSON-canonical or generated-`views/` guidance is not the v2 workflow. Run the actual entrypoint as well as its repository handler; either can be stale independently.
-4. In real GUI1 and GUI2 sessions, check startup injection, a dirty manual-compact gate, an explicit fresh-snapshot save, and successful `/compact` followed by the same repo/context and current Markdown index. Automatic compact must remain fail-open and expose reconciliation debt. Keep bounded before/after hashes and generations locally, not raw sessions. A synthetic hook envelope, `--host` label, or previous cold start does not satisfy this acceptance.
+4. In each selected real host, use an isolated Git project and Mei fixture.
+   Observe startup, prompt bookkeeping, the dirty manual-compact gate, explicit
+   fresh-snapshot save, and manual compact followed by
+   `SessionStart(source=compact)` and matching readback. Verify the same
+   host/thread, an actual artifact, and before/after hashes and generations.
+   If the desktop delivers the compact cue on the next prompt, capture the
+   clean compact receipt first; the later prompt may advance lifecycle
+   generation without changing the saved handoff.
+   Distinguish observed native automatic compact and its recovery debt from
+   synthetic fail-open tests. Keep only bounded acceptance receipts locally, not
+   raw sessions. Synthetic input, a `--host` label or previous cold start is not
+   native acceptance.
+
+**Recorded GUI2 scope.** A prior native run used an isolated synthetic project.
+It exercised cold startup, writer enrollment, one Stop request, the dirty
+manual-compact gate, one authorized save, successful manual compaction with
+the cue on the next prompt, independent same-thread readback, and a new
+observer that did not inherit write authority. The later quiet-output changes
+were checked with automated fixtures; that earlier native run is not a retest
+of their output. Native automatic compaction and writes to real projects
+were not verified.
 
 Host-native memory snapshots are historical evidence, not proof that Mei migration or injection ran. Do not silently enable them, merge host stores, or promote their old instructions to repair a deployment gap.
 
@@ -482,6 +599,8 @@ Setting `paths.obsidian_vault`, creating `.obsidian/`, or passing `check_obsidia
 python scripts/sync_obsidian.py check
 python scripts/sync_obsidian.py sync --source-generation manual
 python scripts/check_obsidian.py
+# Set $ProjectRoot and $ContextId to the verified values for the selected task.
+python scripts/sync_obsidian.py continuity-status --repo-root $ProjectRoot --context-id $ContextId
 # Requires an existing canonical note; substitute its actual category and ID:
 python scripts/sync_obsidian.py uri --note project/example-note.md
 ```
@@ -489,6 +608,12 @@ python scripts/sync_obsidian.py uri --note project/example-note.md
 These commands use the configured absolute vault root. For an explicit Obsidian `--memory-root`/`--vault` override, supply an absolute path; a relative override is not accepted by the vault boundary.
 
 Default direct-root sync/check validates the canonical files without creating `views/`, a second `index.md` or a projection manifest. URI returns a validated open-only link using an encoded absolute file `path`; it does not launch the GUI. Register the containing vault in Obsidian first. Do not pass an absolute directory as the `vault` name. See [Obsidian URI](https://help.obsidian.md/uri). Proposal cards live in `review/`; human captures may live in `inbox/`. `sync_obsidian.py import-inbox --note capture.md --reviewed-personal` imports one reviewed low-risk new note. Existing-note changes still require proposals.
+
+The explicit `continuity-status` command renders a Markdown status card to
+stdout, not to the vault. It separates stored-record integrity, latest-progress
+coverage and current-process write eligibility. A consistent record does not
+verify current artifacts or unsaved work; eligibility is not authorization.
+For evidence review, use the separate [Curator worklist](#curator-worklist).
 
 ### Graph and internal links
 
@@ -514,6 +639,7 @@ Explicit external-vault/namespace projection arguments are legacy compatibility 
 | memory.py | init/read/search/write/propose/apply/doctor/relations; ordinary runtime memory is Markdown only. |
 | memory_markdown.py | Legacy read/write/init/doctor wrapper sharing the same checks/writer; no approval bypass. |
 | review_proposals.py | draft/preview/status/apply/reject, hash-bound review, card drift, retry/idempotency and audit. |
+| review_queue.py | Read-only Curator worklist over explicitly named scoped sources; reasons and evidence pointers, never promotion. |
 | Installed continuity entrypoint | check/save/create/complete; calls repository writers, never handwrites protocol files. |
 | check_continuity.py / checkpoint_continuity.py / sync_continuity.py / create_continuity.py / complete_continuity.py | Deterministic context selection, CAS, lifecycle and completion/export services, not memory promotion. |
 | migrate_memory.py | Knowledge plan/migrate/verify/rollback; explicit maintenance only. |
@@ -523,7 +649,7 @@ Explicit external-vault/namespace projection arguments are legacy compatibility 
 | rebuild_registry.py | Explicitly rebuild bounded MEMORY.md and the memory registry from retrievable canonical Markdown. |
 | audit_skill.py | Read-only comparison of registered/proposed Skill files; no installation or upgrade. |
 | init_local.py | Create ignored local configuration/registries without overwriting existing user records. |
-| validate_repository.py / check_public_git.py | Local schema/registry/proposal/path checks and public-path audit. Paths alone cannot establish staged-content privacy. |
+| validate_repository.py / check_public_git.py | Local schema, registry, proposal and path checks. The Git audit allows only named scaffold paths and checks placeholder blobs in both the index and worktree; review staged content separately. |
 | light_architecture.mjs | Public reproducible rendering, Light/readability transformation, SVG extraction and final checks; no ignored export helper. |
 
 Curator decisions never happen automatically. Memory, context metadata, candidates and historical summaries are data, not current authorization.
@@ -559,6 +685,38 @@ Ordinary project work may save explicitly authorized continuity and one eligible
 
 Keep changes scoped and add a synthetic regression for nontrivial behavior. Read the relevant policy and schema before changing a writer. Test fixtures must not contain personal memory, raw sessions, local paths or credentials. Do not publish `local/`, live memory, generated registries, trajectories, host configuration or screenshots. See [the public-path checker](scripts/check_public_git.py) and [third-party notices](THIRD_PARTY_NOTICES.md); do not introduce a dependency or license claim without reviewing it. No hosted CI status or native-GUI acceptance is implied by the commands below.
 
+The [context/recall cases](evals/cases/context-recall.json) are exercised in
+`test_mei.py` and `test_memory_recall.py`: old saved intent isn't permission,
+unknown external outcomes remain unknown, foreign recall stays excluded, and
+due evidence is distinguishable from a current candidate. These tests measure
+Mei's deterministic boundaries, not whether a model will always follow a
+handoff. Exercise that separately in a fresh native session.
+
+### Why separate checkpoint, recall and review?
+
+[The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory)
+(Anthropic, 2026-11-06)
+distinguishes notes retained across sessions from in-session compaction and
+subsequent consolidation. Mei checkpoints record the evidence, unknowns and
+next safe check that a future session is likely to need. A small startup cue
+points to those saved bytes; it is neither the task body nor permission to
+resume. Curator surfaces an explicit review queue, not background dreaming,
+transcript replay, or automatic promotion.
+
+[Effective context engineering for AI agents](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
+(Anthropic, 2025-09-29) separates structured notes from the context window.
+[Harness design for long-running apps](https://www.anthropic.com/research/harness-design-long-running-apps)
+(Anthropic, 2026-03-24) distinguishes same-thread compaction from a fresh
+context with a structured handoff. Mei likewise distinguishes the compact cue
+from an independent observer readback in a new chat; it does not launch that
+chat. The OpenAI Cookbook's
+[session memory guide](https://developers.openai.com/cookbook/examples/agents_sdk/session_memory)
+(Emre Okcular, 2025-09-09) treats context trimming and compression as policies
+to evaluate. Mei tests checkpoint and retrieval contracts separately from
+recovery after real host compaction. A matching checksum alone cannot show
+that the model recovered the latest progress, or that an interrupted external
+action completed.
+
 ```powershell
 python -X utf8 -B -m unittest discover -s tests -v
 python scripts/validate_repository.py
@@ -570,6 +728,9 @@ git diff --cached --check
 Coverage includes reader/writer contracts, duplicate-key/schema checks, capability boundaries, GUI-free proposal lifecycle, paired-write rollback/stale handling, protected migration/rollback, untouched technical protocols, continuity concurrency/completion and host adapters. Windows new-file publication uses non-replacing rename rather than requiring hardlink privilege; concurrent targets remain protected. Registry generation and validation use the configured canonical root. Synthetic evidence is retained in ignored `.tmp/` rather than batch-deleted. Report denied native junction/symlink fixture setup and skipped checks explicitly; do not weaken reparse validation to obtain a passing result. Production data, native hook trust, real compact/cold starts and Obsidian Graph/Backlinks require separate acceptance.
 
 ### Reproducible Light diagrams
+
+This build applies to the three archived v2.0.0 diagrams. The v2.1.0 handoff
+page is standalone HTML/SVG and is not generated by Archify.
 
 Approved documentation dependencies are installed **Archify 2.17.0-dev.1** and its embedded **JetBrains Mono Google Fonts v24** bytes. No tool installation/upgrade is automatic. A different version requires renewed license and renderer-contract review.
 
@@ -585,7 +746,7 @@ Final SVG typography is enlarged in the project transform to preserve readabilit
 
 ### Browser and human checks
 
-Measure the actual final HTML at 1440×900, 1600×1000, 1920×1080 and 2048×1320. Require no document overflow, readable labels, balanced composition, working search/focus/export and Light mode even with a dark OS preference. Use a separately named browser session/profile, retain screenshots locally and bind the record to the final artifact SHA-256/byte count.
+For the Archify viewers, measure the final HTML at 1440×900, 1600×1000, 1920×1080 and 2048×1320. Require no document overflow, readable labels, balanced composition, working search/focus/export and Light mode even with a dark OS preference. Use a separately named browser session/profile, retain screenshots locally and bind the record to the final artifact SHA-256/byte count.
 
 The upstream `visual-check` utility also recursively removes a temporary browser profile. Do not run it under this repository's deletion policy without a separate explicit exception. A persistent-profile Chrome session through an already installed browser tool can provide supplementary evidence; it must not be relabeled as an upstream visual-check pass.
 

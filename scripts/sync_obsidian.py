@@ -529,9 +529,42 @@ def import_inbox(vault_root: str | Path | None, filename: str, *, memory_root: s
     return result
 
 
+def continuity_status_markdown(repo_root: Path, context_id: str, *, mei_root: Path = ROOT) -> str:
+    """Render the explicit pair's evidence state without opening or writing a vault."""
+    from check_continuity import load_context
+    from continuity_adapters import handoff_status
+    from mei import continuity_readiness
+
+    state = load_context(repo_root, context_id, mei_root=mei_root)
+    handoff = handoff_status(repo_root.resolve(), state, mei_root=mei_root.resolve())
+    status = continuity_readiness(state, handoff)
+    lines = [
+        "# Mei continuity status",
+        "",
+        f"Selected pair: `{state['repo_id']}` / `{state['context_id']}`",
+        "",
+        "| Boundary | Observation |",
+        "| --- | --- |",
+        f"| Stored record integrity | `{status['record_integrity']}` |",
+        f"| Latest progress coverage | `{status['progress_coverage']}` |",
+        f"| Current process write eligibility | `{status['write_eligibility']}` |",
+        f"| Record state | `{status['state']}` |",
+        f"| Lifecycle / synced generation | `{status['generation']} / {status['synced_generation']}` |",
+        f"| Required action | `{status['required_action']}` |",
+    ]
+    if status["recovery_action"]:
+        lines.append(f"| Recovery action | `{status['recovery_action']}` |")
+    lines += [
+        "",
+        "Read-only status: record integrity is not verified progress or authority to resume.",
+        "No vault note, checkpoint, or task changes were made.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def _cli() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["sync", "check", "uri", "import-inbox"])
+    parser.add_argument("command", choices=["sync", "check", "uri", "import-inbox", "continuity-status"])
     parser.add_argument("--vault", type=Path)
     parser.add_argument("--namespace")
     parser.add_argument("--memory-root", type=Path)
@@ -540,7 +573,19 @@ def _cli() -> int:
     parser.add_argument("--expected-sha256")
     parser.add_argument("--source-generation", default="manual")
     parser.add_argument("--lock-timeout", type=float, default=5.0)
+    parser.add_argument("--mei-root", type=Path, default=ROOT)
+    parser.add_argument("--repo-root", type=Path)
+    parser.add_argument("--context-id")
     args = parser.parse_args()
+    if args.command == "continuity-status":
+        if not args.repo_root or not args.context_id:
+            parser.error("continuity-status requires --repo-root and --context-id")
+        try:
+            print(continuity_status_markdown(args.repo_root, args.context_id, mei_root=args.mei_root), end="")
+        except (ValueError, OSError):
+            print("Mei continuity status unavailable for the selected pair.", file=sys.stderr)
+            return 1
+        return 0
     try:
         if args.command == "sync":
             result = sync_obsidian(args.vault, args.source_generation, memory_root=args.memory_root, namespace=args.namespace, lock_timeout=args.lock_timeout)

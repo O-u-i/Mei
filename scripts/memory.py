@@ -22,6 +22,7 @@ from memory_markdown import (
     resolve_memory_root,
     write_note,
 )
+from memory_recall import recall_read, recall_search
 
 
 def search_memory(root: str | Path, query: str, *, schema_root: str | Path | None = None) -> list[dict[str, Any]]:
@@ -97,14 +98,20 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("init", parents=[common])
-    doctor_parser = sub.add_parser("doctor", parents=[common])
+    sub.add_parser("doctor", parents=[common])
 
-    read_parser = sub.add_parser("read", parents=[common])
+    recall = argparse.ArgumentParser(add_help=False)
+    recall.add_argument("--scoped", action="store_true", help="Use only reviewed bindings for the current Git worktree.")
+    recall.add_argument("--repo-root", type=Path, help="Enable scoped recall and confirm the current Git worktree root.")
+
+    read_parser = sub.add_parser("read", parents=[common, recall])
     read_parser.add_argument("--id", action="append", dest="ids")
+    read_parser.add_argument("--expect-sha256", help="Require one scoped note to match the digest returned by search.")
 
-    search_parser = sub.add_parser("search", parents=[common])
+    search_parser = sub.add_parser("search", parents=[common, recall])
     search_parser.add_argument("query", nargs="?")
     search_parser.add_argument("--query", dest="query_flag")
+    search_parser.add_argument("--limit", type=int, help="Maximum scoped recall results; defaults to 3.")
 
     write_parser = sub.add_parser("write", parents=[common])
     write_parser.add_argument("--path", required=True)
@@ -143,13 +150,26 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        root = args.root or resolve_memory_root(args.mei_root)
+        scoped = args.command in {"read", "search"} and (args.scoped or args.repo_root is not None)
         schema_root = args.schema_root
-        if args.command == "init":
+        if not scoped:
+            root = args.root or resolve_memory_root(args.mei_root)
+        if scoped:
+            if schema_root is not None:
+                raise MemoryError("scoped recall uses the canonical schema")
+            selection = {"repo_root": args.repo_root, "expected_memory_root": args.root}
+            if args.command == "read":
+                result = recall_read(args.mei_root, set(args.ids or ()), expected_sha256=args.expect_sha256, **selection)
+            else:
+                result = recall_search(args.mei_root, args.query_flag or args.query or "",
+                                       limit=args.limit if args.limit is not None else 3, **selection)
+        elif args.command == "init":
             result: dict[str, Any] = {"status": "initialized", "created": initialize_memory(root)}
         elif args.command == "doctor":
             result = doctor(root, schema_root=schema_root)
         elif args.command == "read":
+            if args.expect_sha256 is not None:
+                raise MemoryError("--expect-sha256 requires scoped read")
             if args.ids:
                 result = read_memory(root, set(args.ids), schema_root=schema_root)
                 result["status"] = "ok"
@@ -157,6 +177,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = memory_digest(root, schema_root=schema_root)
         elif args.command == "search":
+            if args.limit is not None:
+                raise MemoryError("--limit requires scoped search")
             query = args.query_flag or args.query
             result = {"status": "ok", "query": query, "notes": search_memory(root, query or "", schema_root=schema_root)}
         elif args.command == "write":

@@ -26,7 +26,7 @@ from check_continuity import (
     _check_context_id,
     _safe_relative_path,
     _read_json,
-    _stable_ref_status,
+    _require_current_stable_refs,
     _validate,
     load_context,
     repo_id_for,
@@ -174,7 +174,7 @@ def _checkpoint_locked(
     for key in ("repo_id", "context_id", "status"):
         if proposed_project[key] != state["project"][key]:
             raise ContinuityError(f"checkpoint cannot change {key} or the continuity index")
-    _stable_ref_status(Path(repo_root), proposed_project["stable_refs"])
+    _require_current_stable_refs(Path(repo_root), proposed_project["stable_refs"])
     checkpointer = dict(
         state["checkpointer"],
         writer_session_id=writer_session_id,

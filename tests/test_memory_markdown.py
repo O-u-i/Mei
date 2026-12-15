@@ -9,6 +9,8 @@ import uuid
 from unittest.mock import patch
 from pathlib import Path
 
+from jsonschema import FormatChecker
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -43,6 +45,23 @@ def note(memory_id: str, category: str, body: str, *, relationships: list[str] |
 
 
 class MarkdownMemoryTests(unittest.TestCase):
+    def test_date_time_validation_does_not_depend_on_optional_formats(self):
+        from memory_markdown import parse_note
+
+        path = Path("project/dated-note.md")
+        content = note("dated-note", "project", "Synthetic date validation.")
+        valid = "2028-02-29t06:10:01.123456789-04:30"
+        formats = {key: value for key, value in FormatChecker.checkers.items() if key != "date-time"}
+        with patch.dict(FormatChecker.checkers, formats, clear=True):
+            for field, fallback in (("review_due_at", "null"), ("verified_at", "null"),
+                                    ("updated_at", "'2026-10-15T00:00:00Z'"), ("migrated_at", "null")):
+                source = content.replace(f"{field}: {fallback}", f"{field}: '{valid}'")
+                parse_note(source, path)
+                for invalid in ("2026-12-15", "2026-12-15T00:00:00", "2026-12-15 00:00:00Z",
+                                "2026-12-15T00:00:00+00:60", "2026-02-29T00:00:00Z"):
+                    with self.subTest(field=field, timestamp=invalid), self.assertRaises(MemoryError):
+                        parse_note(source.replace(valid, invalid), path)
+
     def test_description_first_discovery_requires_explicit_id_for_bodies(self):
         import json
         import subprocess
@@ -118,6 +137,94 @@ class MarkdownMemoryTests(unittest.TestCase):
         self.assertEqual(result["ids"], ["line-ending-note"])
         initialize_memory(root)
         self.assertEqual(index.read_bytes(), external)
+
+    def test_doctor_reports_same_id_index_cue_drift_in_one_pass(self):
+        import memory_markdown
+
+        root = fixture_root()
+        initialize_memory(root)
+        original = note("current-note", "project", "Independent evidence.")
+        original = original.replace("scope: test scope", "scope: test scope\ndescription: Current navigation cue.")
+        write_note(root, "project/current-note.md", original)
+        index = root / "MEMORY.md"
+        drifted = index.read_bytes().replace(b"Current navigation cue", b"Old navigation cue")
+        index.write_bytes(drifted)
+        with patch("memory_markdown.read_note", wraps=memory_markdown.read_note) as reads:
+            status = doctor(root)
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(status["status"], "invalid")
+        self.assertIn("descriptions", status["error"])
+        self.assertEqual(index.read_bytes(), drifted)
+        self.assertEqual((root / "project/current-note.md").read_bytes(), original.encode())
+
+    def test_invalid_note_diagnostics_do_not_return_frontmatter_values(self):
+        import json
+        import subprocess
+        from memory_markdown import parse_note
+        from sync_obsidian import check_vault
+
+        root = fixture_root()
+        initialize_memory(root)
+        path = root / "project/example-note.md"
+        content = note("example-note", "project", "The body is also private.")
+        marker = "SYNTHETIC_PRIVATE_DIAG_MARKER"
+        cases = (
+            ("scope: test scope", f"scope: [{marker}", "invalid frontmatter YAML"),
+            ("status: active", f"status: {marker}", "status: enum constraint failed"),
+            ("status: active", f"status: 'password: {marker}'", "possible secret"),
+            ("scope: test scope", f"scope: !!timestamp {marker}", "invalid frontmatter YAML"),
+            ("scope: test scope", f"{marker}: first\n{marker}: second", "duplicate key"),
+        )
+        for old, new, reason in cases:
+            with self.subTest(reason=reason):
+                raw = content.replace(old, new)
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(MemoryError, reason) as exc:
+                    parse_note(raw, path)
+                self.assertNotIn(marker, str(exc.exception))
+                self.assertIn(reason, doctor(root)["error"])
+                health = json.dumps(check_vault(root, memory_root=root))
+                self.assertIn(reason, health)
+                self.assertNotIn(marker, health)
+        command = [sys.executable, "-X", "utf8", "-B", str(ROOT / "scripts/memory.py"),
+                   "read", "--root", str(root), "--id", "example-note"]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("duplicate key", result.stdout)
+        self.assertNotIn(marker, result.stdout)
+        path.write_text(content + f" [[{marker}]]", encoding="utf-8")
+        (root / "MEMORY.md").write_text("- [[project/example-note]]\n", encoding="utf-8")
+        health = doctor(root)
+        self.assertIn("unsafe or missing link target", health["error"])
+        self.assertNotIn(marker, json.dumps(health))
+
+    def test_memory_yaml_loader_preserves_strict_safe_mapping(self):
+        import memory_markdown
+        import yaml
+
+        class PureLoader(yaml.SafeLoader):
+            pass
+
+        PureLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+                                   memory_markdown._construct_unique_mapping)
+        path = Path("project/example-note.md")
+        content = note("example-note", "project", "正文\n").replace(
+            "scope: test scope", "scope: >-\n  Mei memory\n  中文说明\ndescription: '审核后读取'")
+        valid = memory_markdown.parse_note(content.replace("\n", "\r\n"), path)
+        self.assertEqual(valid["scope"], "Mei memory 中文说明")
+        for loader in (memory_markdown._UniqueLoader, PureLoader):
+            with patch("memory_markdown._UniqueLoader", loader):
+                self.assertEqual(memory_markdown.parse_note(content, path), valid)
+                for invalid, reason in (
+                    (content.replace("description: '审核后读取'", "scope: duplicate"), "duplicate key"),
+                    (content.replace("description: '审核后读取'", "10: invalid"), "keys must be strings"),
+                    (content.replace("scope: >-\n  Mei memory\n  中文说明",
+                                     "scope: !!python/tuple [one, two]"), "invalid frontmatter YAML"),
+                    (content.replace("    locator: test", "    locator: test\n    locator: repeated"), "duplicate key"),
+                ):
+                    with self.subTest(loader=loader, reason=reason), self.assertRaisesRegex(MemoryError, reason):
+                        memory_markdown.parse_note(invalid, path)
 
     def test_write_is_discoverable_and_invalid_graph_preserves_both_files(self):
         root = fixture_root()

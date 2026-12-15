@@ -1,6 +1,6 @@
 ---
 name: mei-curator
-description: Review Mei trajectory inbox items and scoped memory candidates for explicit, provenance-checked promotion. Available to agents with authorized local file and Python access; use only for an explicit Mei curation task.
+description: Find review signals in named Mei notes or redacted trajectories, or review one proposal for explicit, evidence-bound promotion. Invoke only for a selected Curator task.
 ---
 
 # Mei Curator
@@ -11,6 +11,27 @@ and confirm the explicitly authorized Curator workflow and actual write scope.
 Do not equate another host's role, a profile name or a confirmation flag with
 native permissions. Missing access means read-only review, not an escalation
 or a claim that promotion ran.
+
+## Find review candidates (read-only)
+
+Use the installed entrypoint `worklist` from the verified Mei checkout only
+when the user selects this audit and the source records. Supply named paths
+and their exact declared scope/project:
+
+```text
+worklist --scope "example note scope" --note project/example-note.md
+worklist --project "Example project" --trajectory inbox/first-task.json --trajectory archive/second-task.json
+```
+
+Repeat selectors only for named, authorized sources. For source drift,
+`--evidence <Mei-relative-path>` checks a bound source pair
+(`source_path` and `source_sha256`) in the supported evidence namespaces;
+it never follows linked source paths by default. A skipped or unavailable
+check does not establish freshness. The output lists evidence pointers, not
+claim or correction text. Duplicate and repeated wording are review signals,
+not new rules; an empty result is not full verification. The worklist cannot
+write, open raw sessions, create a draft, or auto-promote. Select one named
+item for the existing proposal workflow below.
 
 ## Review one source
 
